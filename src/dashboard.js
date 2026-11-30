@@ -175,7 +175,7 @@ export function auditPage(a) {
   const rows = a.comments.map((c) => `<tr><td>${localTime(c.at, true)}</td><td>@${esc(c.user || '?')}</td><td>${esc(c.text)}</td>
 <td>${c.lead ? '<span class="ok">caught</span>' : c.keyword ? '<span class="bad">keyword, not caught</span>' : '<span class="muted">no keyword</span>'}</td><td class="muted">${esc(c.by.join(', '))}</td></tr>`).join('');
   return layout('Comment check', `<div class="card"><h1>Comment check</h1>
-<p>Instagram counts <b>${esc(a.count)}</b> comments and replies on this post and handed over <b>${a.comments.length}</b> comments. Keyword comments the bot hasn't caught: <b>${missed}</b>. Nothing was sent.</p>
+<p>Instagram counts <b>${esc(a.count)}</b> on this post (comments + replies) and handed over <b>${a.comments.length}</b> comments + <b>${a.replies}</b> replies. Held back: <b>${a.withheld ?? 'unknown'}</b>. Keyword comments the bot hasn't caught: <b>${missed}</b>. Nothing was sent.</p>
 <div class="tw"><table><tr><th>When</th><th>Who</th><th>Comment</th><th></th><th>Found by</th></tr>${rows}</table></div></div>
 <div class="card"><h2>Details</h2><pre id="audit-json">${esc(JSON.stringify({ probes: a.probes, chats: a.chats, calls: a.calls }))}</pre></div>`, { nav: '/settings' });
 }

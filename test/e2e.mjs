@@ -189,6 +189,24 @@ async function main() {
     const fails = JSON.parse((await bot('/debug.json')).text).logs.filter((l) => l.event === 'reply_failed').length;
     check('the refused message is logged once, not retried forever', fails === 1, fails);
 
+    console.log('Meta server errors');
+    const cron = async () => { const before = (await lastRun()).at; await fetch(BOT + '/__scheduled?cron=*+*+*+*+*'); await until(async () => (await lastRun()).at !== before, 12000); return lastRun(); };
+    await mock('/_mock/flags', { fail_conversations: 1 });
+    let cr = await cron();
+    check('a failing inbox call does not end the run', cr.passes === 2 && !cr.stoppedBy, cr);
+    await mock('/_mock/flags', { fail_media: 1 });
+    cr = await cron();
+    check('a failing post-list call does not end the run', cr.passes === 2 && !cr.stoppedBy, cr);
+    for (const u of ['vera', 'walt']) await mock('/_mock/comment', { media: 'M1', user: u, text: 'ai' });
+    await runCheck();
+    await sleep(1100);
+    for (const u of ['vera', 'walt']) { await mock('/_mock/follow', { user: u }); await mock('/_mock/message', { user: u, text: 'link' }); }
+    await mock('/_mock/flags', { fail_messages: 1 });
+    await runCheck();
+    check('one failed link does not stop the next person', (await sentTo('vera')).length + (await sentTo('walt')).length === 3, [await sentTo('vera'), await sentTo('walt')]);
+    await runCheck();
+    check('the failed one is retried and gets the link', (await sentTo('vera')).length === 2 && (await sentTo('walt')).length === 2);
+
     console.log('Comments Instagram holds back');
     await mock('/_mock/comment', { media: 'M1', user: 'tess', text: 'AI' });
     await mock('/_mock/hide', { user: 'tess' });
@@ -220,7 +238,7 @@ async function main() {
 
     console.log('Dashboard');
     r = await bot('/campaigns/1');
-    check('campaign page shows 6 links delivered', /<div class="n">6<\/div><div class="l">Links delivered/.test(r.text));
+    check('campaign page shows 8 links delivered', /<div class="n">8<\/div><div class="l">Links delivered/.test(r.text));
     check('campaign page shows 1 new follower (alice)', /<div class="n">1<\/div><div class="l">New followers/.test(r.text));
     check('campaign page has public reply / first DM / link sent columns', r.text.includes('<th>Public reply</th><th>First DM</th><th>Link sent</th>'));
     const aliceRow = r.text.split('<tr>').find((x) => x.includes('@alice')) || '';

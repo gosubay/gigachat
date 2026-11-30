@@ -165,7 +165,7 @@ export async function runOnce(rawEnv, trigger = 'cron') {
         if (s.paused === '1' || s.token_status === 'invalid' || !s.access_token) break;
         await touchLock(env);
       }
-      const sweep = i === 0 && (trigger !== 'cron' || Date.now() - Number(s.last_sweep || 0) > SWEEP_EVERY);
+      const sweep = i === 0 && (trigger !== 'cron' || Date.now() - Number(s.last_sweep || 0) > SWEEP_EVERY) ? { before: s.held_back || '[]' } : null;
       await onePass(env, ig, me, summary, guard, i === 0, steps, i + 1, sweep);
       summary.passes++;
       tMark = Date.now();
@@ -213,8 +213,14 @@ async function onePass(env, ig, me, summary, guard, first, steps, n, sweep) {
   const replies = phaseHandleReplies(env, ig, me, summary, guard, first).finally(() => { t.replies = Date.now() - t0; });
   const [a, b] = await Promise.allSettled([comments, replies]);
   steps[`check${n}`] = t;
-  if (a.status === 'rejected') throw a.reason;
-  if (b.status === 'rejected') throw b.reason;
+  // A Meta hiccup (500, "unknown error", "reduce the amount of data") skips only that step: the other
+  // step and the next check carry on. Only a bad token, rate limit or used-up budget ends the run.
+  for (const [step, r] of [['comments', a], ['replies', b]]) {
+    if (r.status !== 'rejected') continue;
+    if (!(r.reason instanceof IgError) || r.reason.tokenProblem || r.reason.rateLimited) throw r.reason;
+    summary.skipped = [...(summary.skipped || []), step];
+    await log(env, 'warn', 'step_skipped', { step, check: n, ...r.reason.summary() });
+  }
 }
 
 async function ensureMe(env, ig, s) {
@@ -334,7 +340,11 @@ async function phaseFindComments(env, ig, me, campaigns, summary, guard, sweep) 
   // How many comments Instagram counts but doesn't hand over (shown on the home page).
   if (sweep) {
     const held = todo.filter((t) => t.full && t.complete).map((t) => ({ media_id: t.m.id, count: t.count, got: t.got })).filter((x) => x.count > x.got);
-    await setSetting(env, 'held_back', JSON.stringify(held));
+    const now = JSON.stringify(held);
+    if (now !== sweep.before) {
+      await setSetting(env, 'held_back', now);
+      await log(env, 'info', 'comments_held_back', held.map((x) => ({ ...x, held: x.count - x.got })));
+    }
     await setSetting(env, 'last_sweep', Date.now());
   }
   if (!todo.length) return;
@@ -501,7 +511,14 @@ async function phaseHandleReplies(env, ig, me, summary, guard, first) {
   const updated = new Map(convs.map((c) => [c.id, c.updated_time]));
   const finder = waiting.some((l) => !l.conv_id && l.commenter_id) ? await findChats(env, ig, waiting.filter((l) => !l.conv_id)) : () => null;
   // Handle a few people side by side.
-  await mapLimit(waiting, 4, (lead) => handleReply(env, ig, me, summary, guard, lead, updated, finder));
+  await mapLimit(waiting, 4, async (lead) => {
+    try { await handleReply(env, ig, me, summary, guard, lead, updated, finder); }
+    catch (e) {
+      // One person's problem never stops the others. Nothing is marked as handled, so it's retried next check.
+      if (!(e instanceof IgError) || e.tokenProblem || e.rateLimited) throw e;
+      await log(env, 'warn', 'reply_retry', { user: lead.commenter_username, ...e.summary() });
+    }
+  });
 }
 
 // The person, by id or (if Meta uses another id here) by username.

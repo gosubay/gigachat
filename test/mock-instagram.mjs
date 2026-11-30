@@ -104,6 +104,10 @@ export function handler() {
       if (!VALID.has(url.searchParams.get('access_token'))) return err(res, 400, 190, 'Invalid OAuth access token');
       return send(res, 200, { access_token: 'TOKEN2', token_type: 'bearer', expires_in: 5184000 });
     }
+    // Meta's occasional server errors (seen live): the next N calls to this kind of path fail with a 500.
+    for (const kind of ['media', 'conversations', 'messages']) {
+      if (S.flags['fail_' + kind] > 0 && p.endsWith('/' + kind)) { S.flags['fail_' + kind]--; return err(res, 500, 1, 'An unknown error occurred'); }
+    }
     if (S.flags.revokeTokens) return err(res, 400, 190, 'Error validating access token: Session has expired');
     // Meta: each host only accepts its own kind of token.
     if (!(fb ? VALID_FB : VALID).has(auth)) return err(res, 400, 190, 'Invalid OAuth access token - Cannot parse access token');

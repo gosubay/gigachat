@@ -75,10 +75,13 @@ export async function auditComments(env, mediaId) {
       });
     } catch (e) { out.chats.push({ user: p.commenter_username, error: problem(e) }); }
   }
+  // Meta's count includes replies, so compare it with comments + replies.
+  out.replies = (out.probes.replies.pages || []).reduce((n, p) => n + p.replies, 0);
+  out.withheld = out.probes.replies.error ? null : Math.max(0, out.count - out.comments.length - out.replies);
   out.calls = ig.calls;
   await setSetting(env, 'last_audit', JSON.stringify(out));
   await log(env, 'info', 'comment_check', {
-    media_id: mediaId, count: out.count, returned: out.comments.length,
+    media_id: mediaId, countWithReplies: out.count, comments: out.comments.length, replies: out.replies, withheld: out.withheld,
     probes: Object.fromEntries(Object.entries(out.probes).map(([k, p]) => [k, p.error || p.n])),
     keywordNotCaught: out.comments.filter((c) => c.keyword && !c.lead).length,
   });
