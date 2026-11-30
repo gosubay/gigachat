@@ -4,6 +4,8 @@ import { auditComments, auditDm } from './audit.js';
 import { getSettings, setSetting, log } from './db.js';
 import { isLoggedIn, checkPassword, sessionCookie, clearCookie } from './auth.js';
 import { Instagram } from './instagram.js';
+import { handleApi, createApiKey } from './api.js';
+import { handleWebhook } from './webhook.js';
 import * as ui from './dashboard.js';
 
 const html = (body, status = 200, headers = {}) => new Response(body, { status, headers: { 'Content-Type': 'text/html; charset=utf-8', ...headers } });
@@ -38,6 +40,9 @@ async function route(request, env) {
   const flash = url.searchParams.get('flash') || '';
 
   if (path === '/health') return new Response('ok');
+
+  if (path === '/api' || path.startsWith('/api/')) return handleApi(request, env, path, url);
+  if (path === '/webhook') return handleWebhook(request, env, url);
 
   if (path === '/login') {
     if (method === 'POST') {
@@ -133,7 +138,7 @@ async function route(request, env) {
   // Machine-readable snapshot for Claude to self-diagnose.
   if (path === '/debug.json') {
     const s = await getSettings(env);
-    delete s.access_token;
+    for (const k of ['access_token', 'api_key_hash', 'webhook_app_secret', 'webhook_verify_token']) delete s[k];
     const { results: logs } = await env.DB.prepare('SELECT * FROM logs ORDER BY id DESC LIMIT 100').all();
     const { results: leads } = await env.DB.prepare('SELECT * FROM leads ORDER BY id DESC LIMIT 50').all();
     return Response.json({ settings: s, logs, leads });
@@ -141,7 +146,7 @@ async function route(request, env) {
 
   // ----- settings -----
   if (path === '/settings' && method === 'GET') {
-    return html(ui.settingsPage(await getSettings(env), null, flash, false, await recentMediaSafe(env)));
+    return html(ui.settingsPage(await getSettings(env), null, flash, false, await recentMediaSafe(env), url.origin));
   }
   if (path === '/settings/token' && method === 'POST') {
     const token = String((await request.formData()).get('token') || '').trim();
@@ -182,6 +187,23 @@ async function route(request, env) {
     const user = String((await request.formData()).get('username') || '').trim().replace(/^@/, '');
     if (!/^[\w.]{1,30}$/.test(user)) return html(ui.layout('DM check', '<div class="card">Type one Instagram username.</div>'), 400);
     return html(ui.dmCheckPage(await auditDm(env, user)));
+  }
+  // Key for an AI assistant (see api.js). The key itself is only ever shown on this one page.
+  if (path === '/settings/api-key' && method === 'POST') {
+    return html(ui.apiKeyPage(await createApiKey(env), url.origin), 200, { 'Cache-Control': 'no-store' });
+  }
+  if (path === '/settings/api-key-off' && method === 'POST') {
+    await setSetting(env, 'api_key_hash', '');
+    await log(env, 'info', 'api_key_off');
+    return redirect(withFlash('/settings', 'Assistant access is off. The old key no longer works.'));
+  }
+  if (path === '/settings/webhook' && method === 'POST') {
+    const secret = String((await request.formData()).get('secret') || '').trim();
+    if (secret && !/^[0-9a-f]{32}$/i.test(secret)) return redirect(withFlash('/settings', 'That does not look like an app secret, so it was NOT saved (32 letters and numbers).'));
+    await setSetting(env, 'webhook_app_secret', secret);
+    if (secret && !(await getSettings(env)).webhook_verify_token) await setSetting(env, 'webhook_verify_token', crypto.randomUUID());
+    await log(env, 'info', secret ? 'webhook_secret_saved' : 'webhook_off');
+    return redirect(withFlash('/settings', secret ? 'Saved. Now give Meta the address and verify token below.' : 'Webhook is off.'));
   }
   if (path === '/settings/pause' && method === 'POST') {
     const paused = String((await request.formData()).get('paused')) === '1' ? '1' : '0';

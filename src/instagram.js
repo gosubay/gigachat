@@ -116,6 +116,11 @@ export class Instagram {
     return this.request('GET', `/${id}`, { query: { fields: 'id,caption,permalink,timestamp,comments_count' } });
   }
 
+  // One comment by id. Works for comments Meta leaves out of the list too.
+  comment(id) {
+    return this.request('GET', `/${id}`, { query: { fields: 'id,text,timestamp,username,parent_id,media{id}' } });
+  }
+
   // withReplies also returns reply ids, so the total can be compared with comments_count.
   comments(mediaId, after, withReplies = false) {
     return this.request('GET', `/${mediaId}/comments`, {

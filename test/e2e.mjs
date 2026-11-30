@@ -2,6 +2,7 @@
 // the fake Instagram. Run with: npm test
 import { spawn, execSync } from 'node:child_process';
 import fs from 'node:fs';
+import { createHmac } from 'node:crypto';
 import { start as startMock } from './mock-instagram.mjs';
 import { replyPollDue, heaviestUsage } from '../src/engine.js';
 
@@ -342,6 +343,123 @@ async function main() {
     await sleep(3200);
     await runCheck();
     check('after the rest the waiting comment is answered', (await sentTo('xena')).length === 1);
+
+    console.log('AI assistant access');
+    const api = async (path, body, key) => {
+      const res = await fetch(BOT + path, { method: body ? 'POST' : 'GET', headers: { ...(key ? { Authorization: `Bearer ${key}` } : {}), 'Content-Type': 'application/json' }, body: body ? (typeof body === 'string' ? body : JSON.stringify(body)) : undefined });
+      return { status: res.status, body: await res.json().catch(() => null) };
+    };
+    check('no key exists: refused', (await api('/api/status', null, 'x')).status === 401 && (await api('/api/status')).status === 401);
+    r = await bot('/settings/api-key', {});
+    const key = (r.text.match(/gck_[0-9a-f]{64}/) || [])[0];
+    check('key is made and shown', !!key);
+    check('key is shown only once', !(await bot('/settings')).text.includes(key));
+    check('wrong key refused, also for sending', (await api('/api/status', null, key + '0')).status === 401 && (await api('/api/answer', { comments: ['C_1'] }, 'gck_nope')).status === 401);
+    const guide = await (await fetch(BOT + '/api/guide')).text();
+    check('the guide needs no key and holds nothing personal', guide.includes('/api/answer') && !guide.includes('testcreator'));
+    const stat = await api('/api/status', null, key);
+    check('status works and hides secrets', stat.status === 200 && stat.body.campaigns.length === 2 && !JSON.stringify(stat.body).includes(TOKEN), stat);
+    const mk = async (user, text, extra = {}) => (await mock('/_mock/comment', { media: 'M1', user, text, hidden: true, ...extra })).id;
+    const ids = {
+      good: await mk('muse1', 'AI please'), link: await mk('muse2', 'ai'), noKeyword: await mk('muse3', 'nice'),
+      old: await mk('muse4', 'ai', { at: Date.now() - 8 * 864e5 }), before: await mk('muse5', 'ai', { at: Date.now() - 3 * 3600e3 }),
+      mine: await mk('testcreator', 'ai'), reply: await mk('muse6', 'ai', { parent_id: 'C_1' }), other: await mk('muse7', 'ai', { media: 'NOTMINE' }),
+      again: await mk('alice', 'ai'), wrongPost: await mk('muse8', 'poker'),
+    };
+    await runCheck();
+    check('held-back comments were not answered by the bot itself', (await sentTo('muse1')).length === 0 && (await sentTo('muse2')).length === 0);
+    const ans = async (comments, more = {}) => { const x = await api('/api/answer', { comments, ...more }, key); return { status: x.status, by: Object.fromEntries((x.body.results || []).map((q) => [q.comment, q.result])), body: x.body }; };
+    const pv = await ans([ids.good], { preview: true });
+    await runCheck();
+    check('preview sends nothing', pv.by[ids.good] === 'would_queue' && (await sentTo('muse1')).length === 0, pv);
+    const link = `https://www.instagram.com/p/ABC/c/${ids.link}/`, replyUrl = `https://www.instagram.com/p/ABC/c/${ids.good}/r/${ids.reply}/`;
+    const a1 = await ans([ids.good, link, ids.noKeyword, ids.old, ids.before, ids.mine, ids.reply, ids.other, ids.again, replyUrl]);
+    check('a missed comment is queued, by id and by link', a1.by[ids.good] === 'queued' && a1.by[link] === 'queued', a1);
+    check('every unsafe comment is refused', [ids.noKeyword, ids.old, ids.before, ids.mine, ids.reply, ids.other, ids.again, replyUrl].every((x) => a1.by[x] === 'skipped'), a1);
+    const a2 = await ans([ids.wrongPost, 'C_999999', '../me', 'https://evil.example/c/' + ids.wrongPost]);
+    check('keyword of another post, unknown id, odd text and other sites are refused', Object.values(a2.by).length === 4 && Object.values(a2.by).every((x) => x === 'skipped'), a2);
+    await runCheck();
+    st = await mock('/_mock/state');
+    check('the bot sends its normal DM and public reply, once', (await sentTo('muse1')).length === 1 && !!(await sentTo('muse1'))[0].quick_replies && (await sentTo('muse2')).length === 1 && st.replies.filter((x) => [ids.good, ids.link].includes(x.parent)).length === 2);
+    const untouched = [];
+    for (const u of ['muse3', 'muse4', 'muse5', 'muse6', 'muse7', 'muse8', 'testcreator']) if ((await sentTo(u)).length) untouched.push(u);
+    check('nobody else was messaged', untouched.length === 0, untouched);
+    const a3 = await ans([ids.good]);
+    await runCheck();
+    check('asking again does not send twice', a3.by[ids.good] === 'already_done' && (await sentTo('muse1')).length === 1, a3);
+    await ans([await mk('muse9', 'ai'), await mk('muse9', 'ai!')]);
+    await runCheck();
+    check('two comments by one person in one request: one DM', (await sentTo('muse9')).length === 1);
+    const both = await mk('muse10', 'ai');
+    await Promise.all([ans([both]), ans([both]), ans([both])]);
+    await runCheck();
+    check('three requests at the same moment: one DM', (await sentTo('muse10')).length === 1);
+    const rf = await mk('muse11', 'ai');
+    await mock('/_mock/flags', { fail_replies: 1 });
+    await ans([rf]);
+    await runCheck();
+    const repliesTo = async (id) => (await mock('/_mock/state')).replies.filter((x) => x.parent === id).length;
+    check('(public reply refused once)', (await sentTo('muse11')).length === 1 && (await repliesTo(rf)) === 0);
+    const a5 = await ans([rf]);
+    check('a failed public reply is posted on request, without a second DM', a5.by[rf] === 'public_reply_sent' && (await repliesTo(rf)) === 1 && (await sentTo('muse11')).length === 1, a5);
+    check('and not posted again', (await ans([rf])).by[rf] === 'already_done' && (await repliesTo(rf)) === 1);
+    await bot('/settings/pause', { paused: '1' });
+    const held = await mk('muse12', 'ai');
+    const a6 = await ans([held]);
+    await runCheck();
+    check('paused: queued, nothing sent', a6.body.paused === true && (await sentTo('muse12')).length === 0, a6);
+    await bot('/settings/pause', { paused: '0' });
+    await sleep(1100);
+    await mock('/_mock/follow', { user: 'muse1' });
+    await mock('/_mock/message', { user: 'muse1', text: 'Send me the link' });
+    await api('/api/run', {}, key);
+    check('run-now delivers the link after the tap', (await sentTo('muse1')).length === 2, await sentTo('muse1'));
+    check('run-now is limited to once a minute', (await api('/api/run', {}, key)).status === 429);
+    const ppl = await api('/api/people?username=muse1', null, key);
+    check('people list shows what happened', ppl.body.people.length === 1 && ppl.body.people[0].status === 'delivered' && ppl.body.people[0].comment_id === ids.good, ppl);
+    check('odd filters are harmless', (await api("/api/people?limit=abc&status=%27%20OR%201=1--", null, key)).body.people.length === 0);
+    check('bad requests are refused politely', (await api('/api/answer', '{oops', key)).status === 400 && (await api('/api/answer', 'null', key)).status === 400 && (await api('/api/answer', { comments: [] }, key)).status === 400 && (await api('/api/answer', { comments: Array(11).fill('C_1') }, key)).status === 400 && (await api('/api/nope', null, key)).status === 404);
+    await mock('/_mock/flags', { throttle: true });
+    const th = await mk('muse13', 'ai');
+    const a7 = await ans([th]);
+    check('throttled lookup: reported, not queued', a7.by[th] === 'skipped', a7);
+    await mock('/_mock/flags', { throttle: false, usage: 20 });
+    let lim;
+    for (let i = 0; i < 8; i++) lim = await ans(Array(10).fill(ids.good));
+    check('hourly lookup limit works', lim.status === 429, lim);
+    const dj = (await bot('/debug.json')).text;
+    check('debug.json hides the key', !dj.includes(key) && !dj.includes('api_key_hash'));
+    check('actions are in the debug log', dj.includes('api_answer'));
+
+    console.log('Webhook receiver');
+    const SECRET = 'ab'.repeat(16);
+    const hook = async (payload, secret = SECRET, sigOverride) => {
+      const raw = JSON.stringify(payload);
+      const sig = sigOverride ?? 'sha256=' + createHmac('sha256', secret).update(raw).digest('hex');
+      return (await fetch(BOT + '/webhook', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Hub-Signature-256': sig }, body: raw })).status;
+    };
+    const ev = (c, user, text, o = {}) => ({ object: 'instagram', entry: [{ id: o.account || '17841400000000001', time: Math.floor(Date.now() / 1000), changes: [{ field: 'comments', value: { id: c, text, from: { id: 'IGSID_' + user, username: user }, media: { id: o.media || 'M1' }, ...(o.parent ? { parent_id: o.parent } : {}) } }] }] });
+    check('off until a secret is saved', (await hook(ev('C_1', 'x', 'ai'))) === 403);
+    await bot('/settings/webhook', { secret: 'not-a-secret' });
+    check('a wrong-looking secret is not saved', (await hook(ev('C_1', 'x', 'ai'), 'not-a-secret')) === 403);
+    await bot('/settings/webhook', { secret: SECRET });
+    const vt = ((await bot('/settings')).text.match(/Verify token: <code>([^<]+)/) || [])[1];
+    const hs = async (t) => { const x = await fetch(`${BOT}/webhook?hub.mode=subscribe&hub.challenge=4242&hub.verify_token=${t}`); return x.status + (await x.text()); };
+    check("Meta's address check passes with the right token only", (await hs(vt)) === '2004242' && (await hs('nope')).startsWith('403') && (await hs('')).startsWith('403'));
+    const wc = await mk('hook1', 'ai'), w2 = await mk('hook2', 'nice'), w3 = await mk('hook3', 'ai'), w4 = await mk('hook4', 'ai');
+    check('forged and unsigned alerts are refused', (await hook(ev(w3, 'hook3', 'ai'), 'cd'.repeat(16))) === 403 && (await hook(ev(w3, 'hook3', 'ai'), SECRET, '')) === 403);
+    check('real alerts are accepted', (await hook(ev(wc, 'hook1', 'ai'))) === 200 && (await hook(ev(wc, 'hook1', 'ai'))) === 200 && (await hook(ev(w2, 'hook2', 'nice'))) === 200);
+    await hook(ev(w3, 'hook3', 'ai', { account: '999' }));
+    await hook(ev(w4, 'hook4', 'ai', { parent: 'C_1' }));
+    check('odd alerts do not crash it', (await hook({ object: 'instagram', entry: [{ id: '17841400000000001', changes: [{ field: 'comments' }, null] }, null] })) === 200 && (await hook([])) === 200 && (await hook(null)) === 200);
+    await runCheck();
+    check('a held-back comment announced by webhook is answered once', (await sentTo('hook1')).length === 1);
+    check('no keyword, other account, reply: nothing sent', (await sentTo('hook2')).length + (await sentTo('hook3')).length + (await sentTo('hook4')).length === 0);
+    check('debug.json hides the app secret and verify token', !(await bot('/debug.json')).text.includes(SECRET) && !(await bot('/debug.json')).text.includes(vt));
+    await bot('/settings/webhook', { secret: '' });
+    check('can be turned off', (await hook(ev('C_1', 'x', 'ai'))) === 403);
+    await bot('/settings/api-key-off', {});
+    check('turning the key off stops it at once', (await api('/api/status', null, key)).status === 401);
 
     console.log('Token expiry');
     await mock('/_mock/flags', { revokeTokens: true });

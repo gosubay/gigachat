@@ -82,9 +82,10 @@ export function handler() {
     if (p === '/_mock/flags') { Object.assign(S.flags, body); return send(res, 200, S.flags); }
     if (p === '/_mock/comment') {
       const igsid = userByName(body.user);
-      const c = { id: nid('C_'), text: body.text, timestamp: igTime(body.at ? new Date(body.at) : new Date()), from: { id: igsid, username: body.user }, username: body.user };
-      S.comments[body.media].unshift(c);
-      S.media.find((m) => m.id === body.media).comments_count++;
+      const c = { id: nid('C_'), text: body.text, timestamp: igTime(body.at ? new Date(body.at) : new Date()), from: { id: igsid, username: body.user }, username: body.user, ...(body.parent_id ? { parent_id: body.parent_id } : {}), ...(body.hidden ? { hidden: true } : {}) };
+      (S.comments[body.media] ||= []).unshift(c); // unknown media = somebody else's post
+      const post = S.media.find((m) => m.id === body.media);
+      if (post) post.comments_count++;
       return send(res, 200, c);
     }
     // Meta counts some comments without handing them over (seen live 2026-11-30: bare keyword comments).
@@ -108,6 +109,7 @@ export function handler() {
     for (const kind of ['media', 'conversations', 'messages']) {
       if (S.flags['fail_' + kind] > 0 && p.endsWith('/' + kind)) { S.flags['fail_' + kind]--; return err(res, 500, 1, 'An unknown error occurred'); }
     }
+    if (S.flags.fail_replies > 0 && p.endsWith('/replies')) { S.flags.fail_replies--; return err(res, 400, 100, 'Reply refused'); }
     if (S.flags.usage != null) res.setHeader('x-app-usage', JSON.stringify({ call_count: 10, total_cputime: 0, total_time: S.flags.usage }));
     if (S.flags.throttle) { res.setHeader('x-app-usage', '{"call_count":101,"total_time":12,"total_cputime":3}'); return err(res, 403, 4, '(#4) Application request limit reached'); }
     if (S.flags.revokeTokens) return err(res, 400, 190, 'Error validating access token: Session has expired');
@@ -188,6 +190,11 @@ export function handler() {
     if (req.method === 'GET' && a && !b) {
       const media = S.media.find((m) => m.id === a);
       if (media) return send(res, 200, media);
+      // Seen live 2026-11-30: a comment left out of the list still opens by id.
+      for (const [mid, list] of Object.entries(S.comments)) {
+        const c = list.find((x) => x.id === a);
+        if (c) return send(res, 200, { id: c.id, text: c.text, timestamp: c.timestamp, username: c.username, ...(c.parent_id ? { parent_id: c.parent_id } : {}), media: { id: mid } });
+      }
       if (S.convs[a]) {
         const msgs = S.convs[a].messages.slice(0, 20);
         return send(res, 200, { id: a, messages: { data: S.flags.messagesIdsOnly ? msgs.map(({ id, created_time }) => ({ id, created_time })) : msgs } });

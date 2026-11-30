@@ -188,7 +188,16 @@ export function auditPage(a) {
 <div class="card"><h2>Details</h2><pre id="audit-json">${esc(JSON.stringify({ probes: a.probes, chats: a.chats, calls: a.calls }))}</pre></div>`, { nav: '/settings' });
 }
 
-export function settingsPage(s, test, flash, flashErr, media) {
+// Shown once, right after the key is made.
+export function apiKeyPage(key, origin) {
+  return layout('Assistant key', `<div class="card"><h1>Your assistant's key</h1><p class="warn">Copy it now. It won't be shown again.</p>
+<p><code style="word-break:break-all">${esc(key)}</code></p>
+<p>Guide for the assistant: <code>${esc(origin)}/api/guide</code></p>
+<p class="hint">Any older key has stopped working. Only paste this into the assistant's credential store, never in a comment or DM.</p>
+<p><a href="/settings">Back to Settings</a></p></div>`, { nav: '/settings' });
+}
+
+export function settingsPage(s, test, flash, flashErr, media, origin = '') {
   const testHtml = test ? `<div class="card"><h2>Connection test</h2><table>${test.steps.map((x) => `<tr><td>${x.ok === true ? '<span class="ok">✔</span>' : x.ok === false ? '<span class="bad">✘</span>' : '<span class="muted">–</span>'}</td><td>${esc(x.name)}</td><td class="muted">${esc(x.detail)}</td></tr>`).join('')}</table>
 <p class="hint">This checks reading. Sending DMs to strangers is proven by the real test: a second account comments your keyword.</p></div>` : '';
   return layout('Settings', `${testHtml}
@@ -202,6 +211,14 @@ ${media && media.length ? `<div class="card"><h2>Check for missed comments</h2><
 <p><button class="btn sec">Check this post</button></p></form></div>` : ''}
 ${s.access_token ? `<div class="card"><h2>Check a DM</h2><p class="hint">Can the bot see a DM from this person? Sends nothing.</p>
 <form method="post" action="/settings/check-dm"><input type="text" name="username" placeholder="username"><p><button class="btn sec">Check this DM</button></p></form></div>` : ''}
+<div class="card"><h2>AI assistant access</h2><p>${s.api_key_hash ? 'An assistant key is <b class="ok">on</b>.' : 'Off.'}</p>
+<p class="hint">Lets an AI assistant (for example Muse) send the bot's normal reply + DM to a comment it missed. It can't write its own messages or change campaigns.</p>
+<form method="post" action="/settings/api-key" class="inline"><button class="btn sec">${s.api_key_hash ? 'Replace key' : 'Create key'}</button></form>
+${s.api_key_hash ? '<form method="post" action="/settings/api-key-off" class="inline"><button class="btn sec">Turn off</button></form>' : ''}</div>
+<div class="card"><h2>Webhook (instant alerts)</h2><p>${s.webhook_app_secret ? `Listening. ${s.webhook_last ? `Last message from Meta: ${localTime(Number(s.webhook_last), true)}` : 'Nothing received from Meta yet.'}` : 'Off.'}</p>
+${s.webhook_app_secret ? `<p class="hint">Callback URL: <code>${esc(origin)}/webhook</code><br>Verify token: <code>${esc(s.webhook_verify_token)}</code></p>` : ''}
+<form method="post" action="/settings/webhook"><label>Meta app secret <span class="hint">— app settings → Basic → App secret. Leave empty and save to turn off.</span></label>
+<input type="password" name="secret" autocomplete="off"><p><button class="btn sec">Save</button></p></form></div>
 <div class="card"><h2>Pause switch</h2><p>${s.paused === '1' ? 'The bot is <b class="warn">paused</b>: it sends nothing.' : 'The bot is <b class="ok">on</b>.'}</p>
 <form method="post" action="/settings/pause" class="inline"><input type="hidden" name="paused" value="${s.paused === '1' ? '0' : '1'}"><button class="btn ${s.paused === '1' ? '' : 'sec'}">${s.paused === '1' ? 'Resume bot' : 'Pause bot'}</button></form></div>
 <div class="card"><form method="post" action="/logout" class="inline"><button class="btn sec">Sign out</button></form></div>`, { nav: '/settings', flash, flashErr });

@@ -6,7 +6,7 @@ import { Instagram, IgError, BudgetExceeded } from './instagram.js';
 import { setSetting, getSettings, log, logMany, pruneLogs, nowIso, countQueries } from './db.js';
 
 const DAY = 24 * 60 * 60 * 1000;
-const PRIVATE_REPLY_WINDOW = 7 * DAY;
+export const PRIVATE_REPLY_WINDOW = 7 * DAY;
 const WAIT_FOR_TAP_MAX = 30 * DAY;
 const TOKEN_REFRESH_EVERY = 7 * DAY;
 const MAX_DM_ATTEMPTS = 3;
@@ -274,7 +274,7 @@ async function ensureMe(env, ig, s) {
   return { user_id: me.user_id || me.id, id: me.id, username: me.username };
 }
 
-function isMine(from, me) {
+export function isMine(from, me) {
   if (!from) return false;
   return (from.id && (from.id === me.user_id || from.id === me.id)) || (from.username && me.username && from.username === me.username);
 }
@@ -424,7 +424,7 @@ async function phaseFindComments(env, ig, me, campaigns, summary, guard, sweep) 
   }
 }
 
-function pickCampaign(comment, mediaId, byMedia, anyPost) {
+export function pickCampaign(comment, mediaId, byMedia, anyPost) {
   for (const c of byMedia.get(mediaId) || []) if (matchesKeyword(comment.text, c.keywords) && ms(comment.timestamp) > ms(c.created_at)) return c;
   for (const c of anyPost) if (matchesKeyword(comment.text, c.keywords) && ms(comment.timestamp) > ms(c.created_at)) return c;
   return null;
