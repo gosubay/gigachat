@@ -1,5 +1,6 @@
 // Entry point: web dashboard (fetch) + the once-a-minute check (scheduled).
 import { runOnce, connectionTest } from './engine.js';
+import { auditComments } from './audit.js';
 import { getSettings, setSetting, log } from './db.js';
 import { isLoggedIn, checkPassword, sessionCookie, clearCookie } from './auth.js';
 import { Instagram } from './instagram.js';
@@ -140,7 +141,7 @@ async function route(request, env) {
 
   // ----- settings -----
   if (path === '/settings' && method === 'GET') {
-    return html(ui.settingsPage(await getSettings(env), null, flash));
+    return html(ui.settingsPage(await getSettings(env), null, flash, false, await recentMediaSafe(env)));
   }
   if (path === '/settings/token' && method === 'POST') {
     const token = String((await request.formData()).get('token') || '').trim();
@@ -169,6 +170,12 @@ async function route(request, env) {
     const test = await connectionTest(env, s.access_token || '');
     await log(env, test.steps.every((x) => x.ok !== false) ? 'info' : 'warn', 'connection_test', test.steps);
     return html(ui.settingsPage(s, test));
+  }
+  // Read-only: does Instagram hand over every comment it counts?
+  if (path === '/settings/check-comments' && method === 'POST') {
+    const id = String((await request.formData()).get('media_id') || '');
+    if (!/^\w+$/.test(id)) return html(ui.layout('Comment check', '<div class="card">Pick a post first.</div>'), 400);
+    return html(ui.auditPage(await auditComments(env, id)));
   }
   if (path === '/settings/pause' && method === 'POST') {
     const paused = String((await request.formData()).get('paused')) === '1' ? '1' : '0';

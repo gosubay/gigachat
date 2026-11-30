@@ -87,11 +87,14 @@ export function handler() {
       S.media.find((m) => m.id === body.media).comments_count++;
       return send(res, 200, c);
     }
+    // Meta counts some comments without handing them over (seen live 2026-11-30: bare keyword comments).
+    if (p === '/_mock/hide') { for (const c of Object.values(S.comments).flat()) if (c.from.username === body.user) c.hidden = body.hidden !== false; return send(res, 200, { ok: true }); }
     if (p === '/_mock/message') {
       const igsid = userByName(body.user);
       S.consent.add(igsid);
       return send(res, 200, addMsg(igsid, false, body.text));
     }
+    if (p === '/_mock/age-message') { S.users[userByName(body.user)].lastMsgAt = Date.now() - 25 * 3600e3; return send(res, 200, { ok: true }); }
     if (p === '/_mock/follow') { S.users[userByName(body.user)].follows = body.follows !== false; return send(res, 200, { ok: true }); }
 
     // ---- fake Graph API ----
@@ -124,9 +127,13 @@ export function handler() {
       if (url.searchParams.get('platform') !== 'instagram') return err(res, 400, 100, 'platform required');
       let list = Object.entries(S.convs).map(([id, c]) => ({ id, updated_time: c.updated_time, user: c.user }));
       const uid = url.searchParams.get('user_id');
-      if (uid) list = list.filter((c) => c.user === uid);
+      // Seen live 2026-11-30: graph.facebook.com ignores user_id and returns everyone's chats, newest first.
+      if (uid && !fb) list = list.filter((c) => c.user === uid);
       list.sort((x, y) => (x.updated_time < y.updated_time ? 1 : -1));
-      return send(res, 200, { data: list.slice(0, Number(url.searchParams.get('limit') || 25)).map(({ id, updated_time }) => ({ id, updated_time })) });
+      return send(res, 200, { data: list.slice(0, Number(url.searchParams.get('limit') || 25)).map(({ id, updated_time, user }) => ({
+        id, updated_time,
+        ...(String(url.searchParams.get('fields')).includes('participants') ? { participants: { data: [{ id: S.me.user_id, username: S.me.username }, { id: user, username: S.users[user].username }] } } : {}),
+      })) });
     }
     if (req.method === 'POST' && acct && b === 'messages') {
       const r = body.recipient || {};
@@ -162,7 +169,7 @@ export function handler() {
       return send(res, 200, { id: r.id });
     }
     if (req.method === 'GET' && b === 'comments') {
-      const list = S.comments[a];
+      const list = S.comments[a]?.filter((c) => !c.hidden);
       if (!list) return err(res, 400, 100, 'Unsupported get request');
       const after = Number(url.searchParams.get('after') || 0);
       const page = list.slice(after, after + 50);

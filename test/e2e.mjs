@@ -161,6 +161,51 @@ async function main() {
     await runCheck();
     check('no repeat link on next run', (await mock('/_mock/state')).sent.length === 7);
 
+    console.log('Wrong-chat protection');
+    // pat is DMed first, then quinn: quinn's chat is now the newest one in the inbox.
+    await mock('/_mock/comment', { media: 'M1', user: 'pat', text: 'ai' });
+    await mock('/_mock/comment', { media: 'M1', user: 'quinn', text: 'ai' });
+    await runCheck();
+    await sleep(1100);
+    await mock('/_mock/follow', { user: 'pat' });
+    await mock('/_mock/follow', { user: 'quinn' });
+    await mock('/_mock/message', { user: 'quinn', text: 'Send me the link' });
+    await runCheck();
+    check("quinn's tap sends the link to quinn only", (await sentTo('quinn')).length === 2 && (await sentTo('pat')).length === 1, [await sentTo('pat'), await sentTo('quinn')]);
+    await mock('/_mock/message', { user: 'pat', text: 'Send me the link' });
+    await runCheck();
+    check("pat's own tap is seen and gets the link", (await sentTo('pat')).length === 2, await sentTo('pat'));
+
+    console.log('A reply that can no longer be answered');
+    await mock('/_mock/comment', { media: 'M1', user: 'rita', text: 'ai' });
+    await mock('/_mock/comment', { media: 'M1', user: 'sam', text: 'ai' });
+    await runCheck();
+    await sleep(1100);
+    for (const u of ['rita', 'sam']) { await mock('/_mock/follow', { user: u }); await mock('/_mock/message', { user: u, text: 'link' }); }
+    await mock('/_mock/age-message', { user: 'rita' }); // rita's reply window has closed
+    await runCheck();
+    check('one refused message does not stop the others', (await sentTo('sam')).length === 2, await sentTo('sam'));
+    await runCheck();
+    const fails = JSON.parse((await bot('/debug.json')).text).logs.filter((l) => l.event === 'reply_failed').length;
+    check('the refused message is logged once, not retried forever', fails === 1, fails);
+
+    console.log('Comments Instagram holds back');
+    await mock('/_mock/comment', { media: 'M1', user: 'tess', text: 'AI' });
+    await mock('/_mock/hide', { user: 'tess' });
+    await runCheck();
+    check('held-back comment gets nothing yet', (await sentTo('tess')).length === 0);
+    r = await bot('/');
+    check('home page warns that Instagram is holding comments back', /holding back about \d+/.test(r.text));
+    r = await bot('/settings/check-comments', { media_id: 'M1' });
+    check('comment check page works', r.status === 200 && r.text.includes('handed over'), r.text.slice(0, 300));
+    await mock('/_mock/comment', { media: 'M1', user: 'uma', text: 'AI' }); // a newer comment is seen first
+    await runCheck();
+    await mock('/_mock/hide', { user: 'tess', hidden: false }); // released later, comment count unchanged
+    await runCheck();
+    check('released comment is answered even though newer ones were already seen', (await sentTo('tess')).length === 1);
+    await runCheck();
+    check('and only once', (await sentTo('tess')).length === 1);
+
     console.log('Fallbacks Meta might force on us');
     await mock('/_mock/flags', { rejectQuickRepliesInPrivateReply: true, messagesIdsOnly: true });
     await mock('/_mock/comment', { media: 'M1', user: 'erin', text: 'Analyzer' });
@@ -175,7 +220,7 @@ async function main() {
 
     console.log('Dashboard');
     r = await bot('/campaigns/1');
-    check('campaign page shows 3 links delivered', /<div class="n">3<\/div><div class="l">Links delivered/.test(r.text));
+    check('campaign page shows 6 links delivered', /<div class="n">6<\/div><div class="l">Links delivered/.test(r.text));
     check('campaign page shows 1 new follower (alice)', /<div class="n">1<\/div><div class="l">New followers/.test(r.text));
     check('campaign page has public reply / first DM / link sent columns', r.text.includes('<th>Public reply</th><th>First DM</th><th>Link sent</th>'));
     const aliceRow = r.text.split('<tr>').find((x) => x.includes('@alice')) || '';

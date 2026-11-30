@@ -77,6 +77,7 @@ export function statusCard(s) {
   const run = s.last_run ? JSON.parse(s.last_run) : null;
   const connected = !!s.access_token;
   const tokenBad = s.token_status === 'invalid';
+  const held = JSON.parse(s.held_back || '[]').reduce((n, x) => n + x.count - x.got, 0);
   const expires = s.token_expires_at ? Number(s.token_expires_at) : null;
   let state;
   if (!connected) state = `<span class="warn">Not connected</span> — <a href="/settings">paste your Instagram token</a>`;
@@ -87,6 +88,7 @@ export function statusCard(s) {
 <div><h2 style="margin:0">Bot status</h2><div>${state}</div>
 <div class="muted" style="font-size:13px">Last check: ${run ? `${localTime(run.at)} — ${run.stoppedBy ? esc(run.stoppedBy) : `ok, ${run.calls} Instagram calls`}` : 'never'}
 ${expires ? ` · Token valid until ${localTime(expires)} (auto-renews)` : ''}</div></div>
+${held ? `<div class="warn" style="font-size:13px">Instagram is holding back about ${held} comments or replies on your recent posts. The bot can't see or answer those. It re-checks every 10 minutes. <a href="/settings">Check a post</a></div>` : ''}
 <form method="post" action="/run-now" class="inline"><button class="btn sec">Run check now</button></form></div></div>`;
 }
 
@@ -168,7 +170,17 @@ export function logPage(rows, level) {
 ${rows.length ? `<div class="tw"><table>${body}</table></div>` : '<p class="muted">Nothing logged yet.</p>'}</div>`, { nav: '/log' });
 }
 
-export function settingsPage(s, test, flash, flashErr) {
+export function auditPage(a) {
+  const missed = a.comments.filter((c) => c.keyword && !c.lead).length;
+  const rows = a.comments.map((c) => `<tr><td>${localTime(c.at, true)}</td><td>@${esc(c.user || '?')}</td><td>${esc(c.text)}</td>
+<td>${c.lead ? '<span class="ok">caught</span>' : c.keyword ? '<span class="bad">keyword, not caught</span>' : '<span class="muted">no keyword</span>'}</td><td class="muted">${esc(c.by.join(', '))}</td></tr>`).join('');
+  return layout('Comment check', `<div class="card"><h1>Comment check</h1>
+<p>Instagram counts <b>${esc(a.count)}</b> comments and replies on this post and handed over <b>${a.comments.length}</b> comments. Keyword comments the bot hasn't caught: <b>${missed}</b>. Nothing was sent.</p>
+<div class="tw"><table><tr><th>When</th><th>Who</th><th>Comment</th><th></th><th>Found by</th></tr>${rows}</table></div></div>
+<div class="card"><h2>Details</h2><pre id="audit-json">${esc(JSON.stringify({ probes: a.probes, chats: a.chats, calls: a.calls }))}</pre></div>`, { nav: '/settings' });
+}
+
+export function settingsPage(s, test, flash, flashErr, media) {
   const testHtml = test ? `<div class="card"><h2>Connection test</h2><table>${test.steps.map((x) => `<tr><td>${x.ok === true ? '<span class="ok">✔</span>' : x.ok === false ? '<span class="bad">✘</span>' : '<span class="muted">–</span>'}</td><td>${esc(x.name)}</td><td class="muted">${esc(x.detail)}</td></tr>`).join('')}</table>
 <p class="hint">This checks reading. Sending DMs to strangers is proven by the real test: a second account comments your keyword.</p></div>` : '';
   return layout('Settings', `${testHtml}
@@ -177,6 +189,9 @@ export function settingsPage(s, test, flash, flashErr) {
 <form method="post" action="/settings/token"><label>Instagram access token <span class="hint">— from developers.facebook.com → your app → API setup with Unified login → "Generate token". Starts with EAA (older apps: IG)</span></label>
 <input type="password" name="token" placeholder="Paste token here" autocomplete="off"><p class="row"><button class="btn">Save and test</button></p></form>
 ${s.access_token ? `<form method="post" action="/settings/test" class="inline"><button class="btn sec">Run connection test again</button></form>` : ''}</div>
+${media && media.length ? `<div class="card"><h2>Check for missed comments</h2><p class="hint">Reads one post's comments and shows which ones the bot hasn't caught. Sends nothing.</p>
+<form method="post" action="/settings/check-comments"><select name="media_id">${media.map((m) => `<option value="${esc(m.id)}">${esc(localTime(m.timestamp))} · ${esc((m.caption || '(no caption)').slice(0, 60))} · ${m.comments_count ?? 0} comments</option>`).join('')}</select>
+<p><button class="btn sec">Check this post</button></p></form></div>` : ''}
 <div class="card"><h2>Pause switch</h2><p>${s.paused === '1' ? 'The bot is <b class="warn">paused</b>: it sends nothing.' : 'The bot is <b class="ok">on</b>.'}</p>
 <form method="post" action="/settings/pause" class="inline"><input type="hidden" name="paused" value="${s.paused === '1' ? '0' : '1'}"><button class="btn ${s.paused === '1' ? '' : 'sec'}">${s.paused === '1' ? 'Resume bot' : 'Pause bot'}</button></form></div>
 <div class="card"><form method="post" action="/logout" class="inline"><button class="btn sec">Sign out</button></form></div>`, { nav: '/settings', flash, flashErr });

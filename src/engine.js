@@ -11,6 +11,10 @@ const WAIT_FOR_TAP_MAX = 30 * DAY;
 const TOKEN_REFRESH_EVERY = 7 * DAY;
 const MAX_DM_ATTEMPTS = 3;
 const MAX_COMMENT_PAGES = 3;
+// Instagram sometimes counts a comment but holds it back, and may release it later without the count
+// changing. A sweep re-reads recent posts in full to pick those up.
+const SWEEP_EVERY = 10 * 60 * 1000;
+const SWEEP_POSTS = 5;
 const PASS_DEFAULT = '0,20,40'; // checks per cron run, seconds after it fires (wrangler var PASS_SECONDS)
 const LAST_PASS_START_S = 45; // never start a check later than this, so the next minute's run isn't held up
 const LOCK_STALE_MS = 50_000; // a lock older than this belongs to a crashed run
@@ -161,7 +165,8 @@ export async function runOnce(rawEnv, trigger = 'cron') {
         if (s.paused === '1' || s.token_status === 'invalid' || !s.access_token) break;
         await touchLock(env);
       }
-      await onePass(env, ig, me, summary, guard, i === 0, steps, i + 1);
+      const sweep = i === 0 && (trigger !== 'cron' || Date.now() - Number(s.last_sweep || 0) > SWEEP_EVERY);
+      await onePass(env, ig, me, summary, guard, i === 0, steps, i + 1, sweep);
       summary.passes++;
       tMark = Date.now();
     }
@@ -197,12 +202,12 @@ export async function runOnce(rawEnv, trigger = 'cron') {
 }
 
 // One check: new comments -> first DMs, and (at the same time) replies -> follow check -> link.
-async function onePass(env, ig, me, summary, guard, first, steps, n) {
+async function onePass(env, ig, me, summary, guard, first, steps, n, sweep) {
   const t0 = Date.now();
   const { results: campaigns } = await env.DB.prepare('SELECT * FROM campaigns WHERE active = 1').all();
   const t = {};
   const comments = (async () => {
-    if (campaigns.length) await phaseFindComments(env, ig, me, campaigns, summary, guard);
+    if (campaigns.length) await phaseFindComments(env, ig, me, campaigns, summary, guard, sweep);
     await phaseSendFirstDms(env, ig, summary, guard);
   })().finally(() => { t.comments = Date.now() - t0; });
   const replies = phaseHandleReplies(env, ig, me, summary, guard, first).finally(() => { t.replies = Date.now() - t0; });
@@ -249,7 +254,7 @@ async function maybeRefreshToken(env, ig, s) {
 }
 
 // ---------- Phase A: find keyword comments ----------
-async function phaseFindComments(env, ig, me, campaigns, summary, guard) {
+async function phaseFindComments(env, ig, me, campaigns, summary, guard, sweep) {
   const anyPost = campaigns.filter((c) => !c.media_id);
   const byMedia = new Map();
   for (const c of campaigns) if (c.media_id) (byMedia.get(c.media_id) || byMedia.set(c.media_id, []).get(c.media_id)).push(c);
@@ -271,10 +276,14 @@ async function phaseFindComments(env, ig, me, campaigns, summary, guard) {
 
   const quick = []; // small bookkeeping writes, sent as one batch (counts as one query)
   const todo = [];
+  // Posts to re-read in full this time: the newest ones that had a post or comment in the last 7 days.
+  const recent = (m) => Math.max(ms(m.timestamp), ms(seenMap.get(m.id)?.newest_comment_at)) > Date.now() - PRIVATE_REPLY_WINDOW;
+  const sweepIds = new Set(sweep ? relevantMedia.filter((m) => Number(m.comments_count || 0) > 0 && recent(m))
+    .sort((a, b) => ms(b.timestamp) - ms(a.timestamp)).slice(0, SWEEP_POSTS).map((m) => m.id) : []);
   for (const m of relevantMedia) {
     const seen = seenMap.get(m.id);
     const count = Number(m.comments_count || 0);
-    if (seen && count <= seen.comments_count) {
+    if (seen && count <= seen.comments_count && !sweepIds.has(m.id)) {
       if (count < seen.comments_count) quick.push(env.DB.prepare('UPDATE media_seen SET comments_count = ? WHERE media_id = ?').bind(count, m.id));
       continue;
     }
@@ -285,7 +294,11 @@ async function phaseFindComments(env, ig, me, campaigns, summary, guard) {
     const relevant = [...(byMedia.get(m.id) || []), ...anyPost];
     const sinceMs = seen?.newest_comment_at ? ms(seen.newest_comment_at) : 0;
     const oldestCampaignMs = Math.min(...relevant.map((c) => ms(c.created_at)));
-    todo.push({ m, count, sinceMs, floorMs: Math.max(sinceMs, oldestCampaignMs, Date.now() - PRIVATE_REPLY_WINDOW) });
+    // floorMs: oldest comment we may answer. stopMs: how far back to read (a sweep reads all the way).
+    // Comments older than the newest known one are still considered, because Instagram can hand them over late.
+    const floorMs = Math.max(oldestCampaignMs, Date.now() - PRIVATE_REPLY_WINDOW);
+    const full = sweepIds.has(m.id);
+    todo.push({ m, count, sinceMs, full, changed: !seen || count > seen.comments_count, floorMs, stopMs: full ? floorMs : Math.max(floorMs, sinceMs) });
   }
   if (quick.length) await env.DB.batch(quick);
 
@@ -293,32 +306,56 @@ async function phaseFindComments(env, ig, me, campaigns, summary, guard) {
   await mapLimit(todo, 4, async (t) => {
     t.items = [];
     t.newest = t.sinceMs;
+    t.got = 0;
     let after;
-    for (let page = 0; page < MAX_COMMENT_PAGES; page++) {
-      const r = await ig.comments(t.m.id, after);
-      let reachedOld = false;
-      for (const c of r.data || []) {
-        const ct = ms(c.timestamp);
-        t.newest = Math.max(t.newest, ct);
-        if (ct < t.floorMs) { reachedOld = true; continue; }
-        t.items.push(c);
+    try {
+      for (let page = 0; page < MAX_COMMENT_PAGES; page++) {
+        const r = await ig.comments(t.m.id, after, t.full);
+        let reachedOld = false;
+        for (const c of r.data || []) {
+          const ct = ms(c.timestamp);
+          t.got += 1 + (c.replies?.data?.length || 0);
+          t.newest = Math.max(t.newest, ct);
+          if (ct < t.stopMs) reachedOld = true;
+          if (ct >= t.floorMs) t.items.push(c);
+        }
+        after = r.paging?.cursors?.after;
+        if (!r.paging?.next || !after) { t.complete = true; break; }
+        if (reachedOld) break;
       }
-      after = r.paging?.cursors?.after;
-      if (reachedOld || !r.paging?.next || !after) break;
+    } catch (e) {
+      // A sweep is a bonus: if it fails on a post without new comments, carry on with the rest.
+      if (t.changed || !(e instanceof IgError) || e.tokenProblem || e.rateLimited) throw e;
+      t.failed = true;
+      await log(env, 'warn', 'sweep_failed', { media_id: t.m.id, ...e.summary() });
     }
   });
 
+  // How many comments Instagram counts but doesn't hand over (shown on the home page).
+  if (sweep) {
+    const held = todo.filter((t) => t.full && t.complete).map((t) => ({ media_id: t.m.id, count: t.count, got: t.got })).filter((x) => x.count > x.got);
+    await setSetting(env, 'held_back', JSON.stringify(held));
+    await setSetting(env, 'last_sweep', Date.now());
+  }
+  if (!todo.length) return;
+
+  // Comments already saved are skipped, so re-reading a post costs nothing extra.
+  const { results: knownRows } = await env.DB.prepare(`SELECT comment_id FROM leads WHERE media_id IN (${todo.map(() => '?').join(',')})`).bind(...todo.map((t) => t.m.id)).all();
+  const known = new Set(knownRows.map((r) => r.comment_id));
+
   // Per post: save all matching comments + mark the post as read in ONE batch (one query), so a
   // flood of comments can't use up the 50 queries before any DM is sent.
-  for (const { m, count, items, newest } of todo) {
-    guard();
+  for (const { m, count, items, newest, failed, changed } of todo) {
+    if (failed) continue;
     const matched = [];
     for (const c of items) {
-      if (c.parent_id) continue;
+      if (c.parent_id || known.has(c.id)) continue;
       if (isMine(c.from || { username: c.username }, me)) continue;
       const camp = pickCampaign(c, m.id, byMedia, anyPost);
       if (camp) matched.push({ c, camp });
     }
+    if (!changed && !matched.length) continue;
+    guard();
     const stmts = matched.map(({ c, camp }) => env.DB.prepare(
       `INSERT OR IGNORE INTO leads (campaign_id, comment_id, media_id, commenter_id, commenter_username, comment_text, commented_at, status)
        VALUES (?, ?, ?, ?, ?, ?, ?, 'new')`
@@ -462,19 +499,41 @@ async function phaseHandleReplies(env, ig, me, summary, guard, first) {
 
   const convs = (await ig.conversations(50)).data || [];
   const updated = new Map(convs.map((c) => [c.id, c.updated_time]));
+  const finder = waiting.some((l) => !l.conv_id && l.commenter_id) ? await findChats(env, ig, waiting.filter((l) => !l.conv_id)) : () => null;
   // Handle a few people side by side.
-  await mapLimit(waiting, 4, (lead) => handleReply(env, ig, me, summary, guard, lead, updated));
+  await mapLimit(waiting, 4, (lead) => handleReply(env, ig, me, summary, guard, lead, updated, finder));
 }
 
-async function handleReply(env, ig, me, summary, guard, lead, updated) {
+// The person, by id or (if Meta uses another id here) by username.
+const isPerson = (x, lead) => !!x && ((x.id && x.id === lead.commenter_id) || (x.username && x.username === lead.commenter_username));
+
+// Reads the newest chats with their participants and returns lead -> chat. Never guesses: no match, no chat.
+async function findChats(env, ig, leads) {
+  const chats = [];
+  const find = (lead) => chats.find((c) => (c.participants?.data || []).some((x) => isPerson(x, lead))) || null;
+  try {
+    let after;
+    for (let page = 0; page < 2; page++) {
+      if (ig.remaining() < 5) break;
+      const r = await ig.conversationsWithPeople(after);
+      chats.push(...(r.data || []));
+      after = r.paging?.cursors?.after;
+      if (!after || !r.paging?.next || leads.every((l) => find(l))) break;
+    }
+  } catch (e) {
+    if (!(e instanceof IgError) || e.tokenProblem || e.rateLimited) throw e;
+    await log(env, 'warn', 'chat_lookup_failed', e.summary());
+  }
+  return find;
+}
+
+async function handleReply(env, ig, me, summary, guard, lead, updated, finder) {
   if (ig.remaining() < 3) throw new BudgetExceeded();
   let convId = lead.conv_id;
   if (!convId) {
-    if (!lead.commenter_id) return;
-    guard();
-    const r = await ig.conversationWith(lead.commenter_id);
-    const c = (r.data || [])[0];
+    const c = finder(lead);
     if (!c) return; // conversation not visible yet; try next check
+    guard();
     convId = c.id;
     updated.set(c.id, c.updated_time);
     await updateLead(env, lead.id, { conv_id: convId });
@@ -486,7 +545,14 @@ async function handleReply(env, ig, me, summary, guard, lead, updated) {
   // Instagram times have 1-second precision, so allow a 1-second margin around our DM.
   const after = Math.max(Math.floor(ms(lead.dm_sent_at) / 1000) * 1000 - 1000, ms(lead.last_handled_msg_at));
   const msgs = await readMessages(ig, convId, after);
-  const fromThem = msgs.filter((m) => !isMine(m.from, me) && ms(m.created_time) > after)
+  const others = msgs.filter((m) => m.from && !isMine(m.from, me));
+  // Wrong chat saved earlier: forget it and look it up again, instead of answering someone else's tap.
+  if (others.length && !others.some((m) => isPerson(m.from, lead))) {
+    await updateLead(env, lead.id, { conv_id: null, conv_seen_at: null });
+    await log(env, 'warn', 'wrong_chat', { user: lead.commenter_username });
+    return;
+  }
+  const fromThem = others.filter((m) => isPerson(m.from, lead) && ms(m.created_time) > after)
     .sort((a, b) => ms(b.created_time) - ms(a.created_time));
   // updated_time has 1-second precision: only mark a chat as "seen" once that second is safely past,
   // otherwise a reply landing in the same second would be missed.
@@ -500,6 +566,16 @@ async function handleReply(env, ig, me, summary, guard, lead, updated) {
   const tap = fromThem[0];
   summary.taps++;
   const igsid = lead.commenter_id || tap.from?.id;
+  try { await answerTap(env, ig, summary, lead, camp, tap, igsid, seenMark); }
+  catch (e) {
+    if (!(e instanceof IgError) || e.tokenProblem || e.rateLimited || e.status >= 500) throw e;
+    // Meta refuses for good (e.g. more than 24 h since their message): wait for their next message.
+    await updateLead(env, lead.id, { last_error: e.message, last_handled_msg_at: normTime(tap.created_time), conv_seen_at: seenMark });
+    await log(env, 'warn', 'reply_failed', { user: lead.commenter_username, ...e.summary() });
+  }
+}
+
+async function answerTap(env, ig, summary, lead, camp, tap, igsid, seenMark) {
   let follows = true;
   if (camp.require_follow) {
     const p = await ig.userProfile(igsid);
@@ -508,7 +584,7 @@ async function handleReply(env, ig, me, summary, guard, lead, updated) {
   if (follows) {
     await ig.sendMessage(igsid, linkMessage(lead, camp));
     await updateLead(env, lead.id, {
-      status: 'delivered', delivered_at: nowIso(), taps: lead.taps + 1,
+      status: 'delivered', delivered_at: nowIso(), last_error: null, taps: lead.taps + 1,
       last_handled_msg_at: normTime(tap.created_time), conv_seen_at: seenMark,
     });
     summary.delivered++;

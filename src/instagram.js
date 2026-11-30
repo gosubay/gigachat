@@ -100,9 +100,10 @@ export class Instagram {
     return this.request('GET', `/${id}`, { query: { fields: 'id,caption,permalink,timestamp,comments_count' } });
   }
 
-  comments(mediaId, after) {
+  // withReplies also returns reply ids, so the total can be compared with comments_count.
+  comments(mediaId, after, withReplies = false) {
     return this.request('GET', `/${mediaId}/comments`, {
-      query: { fields: 'id,text,timestamp,from{id,username},username,parent_id', limit: 50, after },
+      query: { fields: `id,text,timestamp,from{id,username},username,parent_id${withReplies ? ',replies.limit(50){id}' : ''}`, limit: 50, after },
     });
   }
 
@@ -124,8 +125,10 @@ export class Instagram {
     return this.request('GET', `${await this.acct()}/conversations`, { query: { platform: 'instagram', fields: 'id,updated_time', limit } });
   }
 
-  async conversationWith(igsid) {
-    return this.request('GET', `${await this.acct()}/conversations`, { query: { platform: 'instagram', user_id: igsid, fields: 'id,updated_time' } });
+  // Newest chats with who is in them. (Asking for one person with user_id doesn't work on
+  // graph.facebook.com: it returns everyone's chats, so the bot matches the person itself.)
+  async conversationsWithPeople(after) {
+    return this.request('GET', `${await this.acct()}/conversations`, { query: { platform: 'instagram', fields: 'id,updated_time,participants', limit: 20, after } });
   }
 
   // Tries to get the newest messages with sender + text in one call.

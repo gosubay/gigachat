@@ -1,0 +1,86 @@
+// Read-only check (dashboard -> Settings -> "Check for missed comments"). Sends nothing.
+// Compares the comments Instagram counts on a post with the ones it actually hands over, tries every
+// way of asking for them, and tests whether looking up one person's chat returns that person.
+import { Instagram, IgError } from './instagram.js';
+import { getSettings, setSetting, log, nowIso } from './db.js';
+import { matchesKeyword, ms } from './engine.js';
+
+const FIELDS = 'id,text,timestamp,username,from{id,username},parent_id';
+
+export async function auditComments(env, mediaId) {
+  const s = await getSettings(env);
+  const ig = new Instagram(env, s.access_token, 40, s.ig_user_id);
+  const out = { at: nowIso(), media_id: mediaId, probes: {}, chats: [] };
+  const all = new Map();
+  const problem = (e) => (e instanceof IgError ? e.summary() : { message: e.message });
+
+  const probe = async (name, path, query, pick = (r) => r) => {
+    const p = { n: 0, pages: [] };
+    out.probes[name] = p;
+    try {
+      let after;
+      for (let i = 0; i < 4; i++) {
+        const r = pick(await ig.request('GET', path, { query: { ...query, after } })) || {};
+        const data = r.data || [];
+        const times = data.map((c) => ms(c.timestamp));
+        p.pages.push({
+          n: data.length, next: !!r.paging?.next, newestFirst: times.every((t, k) => !k || t <= times[k - 1]),
+          replies: data.reduce((a, c) => a + (c.replies?.data?.length || 0), 0),
+        });
+        p.n += data.length;
+        for (const c of data) {
+          if (c.parent_id) continue;
+          const old = all.get(c.id) || { by: [] };
+          if (!old.by.includes(name)) old.by.push(name);
+          all.set(c.id, { ...old, ...c });
+        }
+        after = r.paging?.cursors?.after;
+        if (!after || !data.length || !r.paging?.next) break;
+      }
+    } catch (e) { p.error = problem(e); }
+  };
+
+  const info = await ig.request('GET', `/${mediaId}`, { query: { fields: 'id,comments_count,timestamp' } });
+  out.count = info.comments_count;
+  await probe('bot', `/${mediaId}/comments`, { fields: FIELDS, limit: 50 });
+  await probe('replies', `/${mediaId}/comments`, { fields: 'id,timestamp,replies.limit(50){id}', limit: 50 });
+  await probe('idOnly', `/${mediaId}/comments`, { fields: 'id,timestamp', limit: 50 });
+  await probe('small', `/${mediaId}/comments`, { fields: FIELDS, limit: 10 });
+  await probe('oldestFirst', `/${mediaId}/comments`, { fields: FIELDS, limit: 50, order: 'chronological' });
+  await probe('ordered', `/${mediaId}/ordered_comments`, { fields: FIELDS, limit: 50 });
+  await probe('expanded', `/${mediaId}`, { fields: `comments.limit(50){${FIELDS}}` }, (r) => r.comments);
+
+  const { results: leads } = await env.DB.prepare('SELECT comment_id FROM leads WHERE media_id = ?').bind(mediaId).all();
+  const { results: camps } = await env.DB.prepare('SELECT name, keywords, media_id FROM campaigns WHERE active = 1').all();
+  const known = new Set(leads.map((l) => l.comment_id));
+  out.comments = [...all.values()].sort((a, b) => ms(a.timestamp) - ms(b.timestamp)).map((c) => ({
+    at: c.timestamp, user: c.from?.username || c.username, text: (c.text || '').slice(0, 60), lead: known.has(c.id), by: c.by,
+    keyword: camps.find((k) => (!k.media_id || k.media_id === mediaId) && matchesKeyword(c.text, k.keywords))?.name || null,
+  }));
+
+  // Chat lookup: only records whether the right person came back, never who else is in the inbox.
+  const { results: people } = await env.DB.prepare(
+    'SELECT commenter_id, commenter_username FROM leads WHERE commenter_id IS NOT NULL GROUP BY commenter_id ORDER BY MAX(id) DESC LIMIT 8'
+  ).all();
+  for (const p of people) {
+    try {
+      const r = await ig.request('GET', `${await ig.acct()}/conversations`, {
+        query: { platform: 'instagram', user_id: p.commenter_id, fields: 'id,updated_time,participants', limit: 10 },
+      });
+      const list = r.data || [];
+      const at = (f) => list.findIndex((c) => (c.participants?.data || []).some(f));
+      out.chats.push({
+        user: p.commenter_username, returned: list.length, hasParticipants: !!list[0]?.participants,
+        positionById: at((x) => x.id === p.commenter_id), positionByName: at((x) => x.username === p.commenter_username),
+      });
+    } catch (e) { out.chats.push({ user: p.commenter_username, error: problem(e) }); }
+  }
+  out.calls = ig.calls;
+  await setSetting(env, 'last_audit', JSON.stringify(out));
+  await log(env, 'info', 'comment_check', {
+    media_id: mediaId, count: out.count, returned: out.comments.length,
+    probes: Object.fromEntries(Object.entries(out.probes).map(([k, p]) => [k, p.error || p.n])),
+    keywordNotCaught: out.comments.filter((c) => c.keyword && !c.lead).length,
+  });
+  return out;
+}
