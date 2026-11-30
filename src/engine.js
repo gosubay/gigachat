@@ -15,6 +15,13 @@ const MAX_COMMENT_PAGES = 3;
 // changing. A sweep re-reads recent posts in full to pick those up.
 const SWEEP_EVERY = 10 * 60 * 1000;
 const SWEEP_POSTS = 5;
+// When Meta throttles the app, stop calling for a while (5 min, doubling up to 30): calls made while
+// throttled can keep the limit from clearing.
+const PACE_STOP = 95; // % of Meta's limit at which the bot stops sending and waits for room
+const PACE_SLOW = 70; // from here on, one send at a time
+const PENDING = "waiting: Instagram's limit is nearly used up";
+const RATE_REST_S = 300;
+const RATE_REST_MAX = 6;
 const PASS_DEFAULT = '0,20,40'; // checks per cron run, seconds after it fires (wrangler var PASS_SECONDS)
 const LAST_PASS_START_S = 45; // never start a check later than this, so the next minute's run isn't held up
 const LOCK_STALE_MS = 50_000; // a lock older than this belongs to a crashed run
@@ -116,6 +123,25 @@ async function mapLimit(items, limit, fn) {
   return out;
 }
 
+// Meta limits the app by its own processing time, and reading the inbox is by far the slowest call (~4 s).
+// So read it often only while someone is likely to tap:
+//   DM or tap in the last 15 min: every check · last 24 h: once a minute · older: every 5 min.
+//   If Meta says 75%+ of the limit is used: at most once a minute (every 5 min when nobody is fresh).
+// heaviest = the highest percentage in Meta's x-app-usage header.
+export function replyPollDue(waiting, { manual = false, first = true, minute = 0, heaviest = 0, now = Date.now() } = {}) {
+  if (!waiting.length) return false;
+  if (manual) return true;
+  const age = now - Math.max(...waiting.map((l) => Math.max(ms(l.dm_sent_at), ms(l.last_handled_msg_at))));
+  const fresh = age < 15 * 60 * 1000;
+  if (heaviest >= 75) return first && (fresh || minute % 5 === 0);
+  if (fresh) return true;
+  return first && (age < DAY || minute % 5 === 0);
+}
+export function heaviestUsage(lastRun) {
+  try { return Math.max(0, ...Object.values(JSON.parse(JSON.parse(lastRun).usage['x-app-usage'])).map(Number).filter(Number.isFinite)); }
+  catch { return 0; }
+}
+
 // When each check starts, in seconds after the cron fires. Cron can't run more often than once a
 // minute, so one cron run does several checks (default 0s, 20s, 40s): DMs go out ~10s after a
 // comment on average instead of ~30s. All checks in a minute share the 45-call and 50-query limits.
@@ -142,13 +168,20 @@ export async function runOnce(rawEnv, trigger = 'cron') {
   }
   mark('lock');
   let ig;
+  let rest = 0;
+  let lastUsage = null;
+  let lastUsageAt = 0;
   try {
     let s = await getSettings(env);
+    try { const lr = JSON.parse(s.last_run); lastUsage = lr.usage || null; lastUsageAt = Number(lr.usageAt || 0); } catch { /* first run */ }
     if (!s.access_token) { summary.stoppedBy = 'not connected'; return summary; }
     if (s.token_status === 'invalid') { summary.stoppedBy = 'token invalid - paste a new one in Settings'; return summary; }
     if (s.paused === '1') { summary.stoppedBy = 'paused'; return summary; }
+    if (Date.now() < Number(s.rate_rest_until || 0)) { summary.stoppedBy = `Instagram rate limit - resting until ${new Date(Number(s.rate_rest_until)).toISOString()}`; return summary; }
+    rest = Number(s.rate_rest_count || 0);
 
     ig = new Instagram(env, s.access_token, undefined, s.ig_user_id);
+    if (lastUsage) { ig.usage = lastUsage; ig.usageAt = lastUsageAt; }
     const me = await ensureMe(env, ig, s);
     await maybeRefreshToken(env, ig, s);
     mark('setup');
@@ -165,11 +198,13 @@ export async function runOnce(rawEnv, trigger = 'cron') {
         if (s.paused === '1' || s.token_status === 'invalid' || !s.access_token) break;
         await touchLock(env);
       }
-      const sweep = i === 0 && (trigger !== 'cron' || Date.now() - Number(s.last_sweep || 0) > SWEEP_EVERY) ? { before: s.held_back || '[]' } : null;
-      await onePass(env, ig, me, summary, guard, i === 0, steps, i + 1, sweep);
+      const heaviest = ig.appUse();
+      const sweep = i === 0 && heaviest < 75 && (trigger !== 'cron' || Date.now() - Number(s.last_sweep || 0) > SWEEP_EVERY) ? { before: s.held_back || '[]' } : null;
+      await onePass(env, ig, me, summary, guard, i === 0, steps, i + 1, sweep, heaviest, Number(s.inbox_plain_until || 0) > Date.now());
       summary.passes++;
       tMark = Date.now();
     }
+    if (rest) await setSetting(env, 'rate_rest_count', '0'); // a clean run: start from the short rest next time
   } catch (e) {
     if (e instanceof BudgetExceeded) {
       summary.stoppedBy = 'call budget used up - continues next minute';
@@ -179,8 +214,12 @@ export async function runOnce(rawEnv, trigger = 'cron') {
       await setSetting(env, 'token_status', 'invalid');
       await log(env, 'error', 'token_rejected', e.summary());
     } else if (e instanceof IgError && e.rateLimited) {
-      summary.stoppedBy = 'Instagram rate limit - waiting';
-      await log(env, 'warn', 'rate_limited', e.summary());
+      const base = Number(rawEnv.RATE_REST_SECONDS || RATE_REST_S);
+      const restS = Math.min(base * 2 ** rest, base * RATE_REST_MAX);
+      summary.stoppedBy = `Instagram rate limit - resting ${Math.round(restS / 60)} min`;
+      await setSetting(env, 'rate_rest_until', Date.now() + restS * 1000);
+      await setSetting(env, 'rate_rest_count', Math.min(rest + 1, 6));
+      await log(env, 'warn', 'rate_limited', { ...e.summary(), restSeconds: restS });
     } else {
       summary.stoppedBy = 'error: ' + (e.message || String(e));
       await log(env, 'error', 'run_crashed', { message: e.message, stack: String(e.stack || '').slice(0, 1500), ...(e.summary ? e.summary() : {}) });
@@ -190,6 +229,8 @@ export async function runOnce(rawEnv, trigger = 'cron') {
     summary.ms = Date.now() - started;
     summary.steps = steps;
     summary.metaMs = ig?.ms || 0;
+    const usage = ig?.usage || lastUsage; // a run without calls keeps the last reading
+    if (usage) { summary.usage = usage; summary.usageAt = ig?.usage ? ig.usageAt : lastUsageAt; }
     summary.metaCalls = ig?.trace || [];
     summary.dbQueries = counter.n + 1; // + this last_run write
     await setSetting(env, 'last_run', JSON.stringify(summary));
@@ -202,7 +243,7 @@ export async function runOnce(rawEnv, trigger = 'cron') {
 }
 
 // One check: new comments -> first DMs, and (at the same time) replies -> follow check -> link.
-async function onePass(env, ig, me, summary, guard, first, steps, n, sweep) {
+async function onePass(env, ig, me, summary, guard, first, steps, n, sweep, heaviest, plain) {
   const t0 = Date.now();
   const { results: campaigns } = await env.DB.prepare('SELECT * FROM campaigns WHERE active = 1').all();
   const t = {};
@@ -210,7 +251,7 @@ async function onePass(env, ig, me, summary, guard, first, steps, n, sweep) {
     if (campaigns.length) await phaseFindComments(env, ig, me, campaigns, summary, guard, sweep);
     await phaseSendFirstDms(env, ig, summary, guard);
   })().finally(() => { t.comments = Date.now() - t0; });
-  const replies = phaseHandleReplies(env, ig, me, summary, guard, first).finally(() => { t.replies = Date.now() - t0; });
+  const replies = phaseHandleReplies(env, ig, me, summary, guard, first, heaviest, plain).finally(() => { t.replies = Date.now() - t0; });
   const [a, b] = await Promise.allSettled([comments, replies]);
   steps[`check${n}`] = t;
   // A Meta hiccup (500, "unknown error", "reduce the amount of data") skips only that step: the other
@@ -399,11 +440,12 @@ async function phaseSendFirstDms(env, ig, summary, guard) {
   // Each person needs up to 3 calls (DM with button, plain DM fallback, public reply). Start only as
   // many as the budget covers; the rest wait for the next check.
   const now = leads.slice(0, Math.floor(ig.remaining() / 3));
-  await mapLimit(now, 5, (lead) => sendFirstDm(env, ig, lead, summary, guard));
+  await mapLimit(now, ig.appUse() >= PACE_SLOW ? 1 : 3, (lead) => sendFirstDm(env, ig, lead, summary, guard));
   if (now.length < leads.length) throw new BudgetExceeded();
 }
 
 async function sendFirstDm(env, ig, lead, summary, guard) {
+  if (ig.appUse() >= PACE_STOP) { summary.paced = (summary.paced || 0) + 1; return; } // stays 'new': sent when there's room
   guard();
   const camp = campaignOf(lead);
   if (Date.now() - ms(lead.commented_at) > PRIVATE_REPLY_WINDOW - 60_000) {
@@ -494,7 +536,7 @@ function campaignOf(lead) {
 }
 
 // ---------- Phase C: read replies, check follow, deliver link ----------
-async function phaseHandleReplies(env, ig, me, summary, guard, first) {
+async function phaseHandleReplies(env, ig, me, summary, guard, first, heaviest, plain) {
   // Give up on people who never replied after 30 days (once a minute is plenty).
   if (first) {
     await env.DB.prepare(`UPDATE leads SET status = 'expired', updated_at = datetime('now') WHERE status = 'waiting_tap' AND dm_sent_at < ?`)
@@ -505,8 +547,32 @@ async function phaseHandleReplies(env, ig, me, summary, guard, first) {
     `SELECT l.*, c.name AS c_name, c.comment_replies, c.dm_text, c.button_text, c.require_follow, c.link_text, c.link_url, c.not_following_text
      FROM leads l JOIN campaigns c ON c.id = l.campaign_id WHERE l.status = 'waiting_tap' ORDER BY l.updated_at LIMIT 200`
   ).all();
-  if (!waiting.length) return;
+  if (!replyPollDue(waiting, { manual: summary.trigger !== 'cron', first, minute: new Date().getUTCMinutes(), heaviest })) return;
 
+  // Normal way: one inbox list that already contains the latest messages.
+  const chats = plain ? null : await readInbox(env, ig, waiting);
+  if (chats) {
+    const jobs = [];
+    for (const lead of waiting) {
+      const chat = chats.find((c) => (c.participants?.data || []).some((x) => isPerson(x, lead)));
+      const after = repliedAfter(lead);
+      const tap = (chat?.messages?.data || []).filter((m) => !isMine(m.from, me) && isPerson(m.from, lead) && ms(m.created_time) > after)
+        .sort((x, y) => ms(y.created_time) - ms(x.created_time))[0];
+      if (tap) jobs.push({ lead, tap });
+    }
+    // Longest-waiting tap first.
+    jobs.sort((x, y) => ms(x.tap.created_time) - ms(y.tap.created_time));
+    await mapLimit(jobs, ig.appUse() >= PACE_SLOW ? 1 : 3, async ({ lead, tap }) => {
+      try { if (ig.remaining() < 2) throw new BudgetExceeded(); guard(); await handleTap(env, ig, summary, lead, tap, lead.conv_seen_at); }
+      catch (e) {
+        if (!(e instanceof IgError) || e.tokenProblem || e.rateLimited) throw e;
+        await log(env, 'warn', 'reply_retry', { user: lead.commenter_username, ...e.summary() });
+      }
+    });
+    return;
+  }
+
+  // Fallback: plain list, then open each changed chat.
   const convs = (await ig.conversations(50)).data || [];
   const updated = new Map(convs.map((c) => [c.id, c.updated_time]));
   const finder = waiting.some((l) => !l.conv_id && l.commenter_id) ? await findChats(env, ig, waiting.filter((l) => !l.conv_id)) : () => null;
@@ -544,6 +610,37 @@ async function findChats(env, ig, leads) {
   return find;
 }
 
+// Instagram times have 1-second precision, so allow a 1-second margin around our DM.
+const repliedAfter = (lead) => Math.max(Math.floor(ms(lead.dm_sent_at) / 1000) * 1000 - 1000, ms(lead.last_handled_msg_at));
+
+// Newest chats with messages, back one hour (3 pages at most). Reads further while someone whose answer
+// was held up is still missing. Returns null if Meta doesn't give usable messages this way.
+async function readInbox(env, ig, waiting) {
+  const chats = [];
+  const held = waiting.filter((l) => l.last_error === PENDING);
+  try {
+    let after;
+    for (let page = 0; page < 3; page++) {
+      const r = await ig.inbox(after);
+      const data = r.data || [];
+      chats.push(...data);
+      after = r.paging?.cursors?.after;
+      const reachedOld = data.some((c) => ms(c.updated_time) < Date.now() - 60 * 60 * 1000);
+      const allHeldFound = held.every((l) => chats.some((c) => (c.participants?.data || []).some((x) => isPerson(x, l))));
+      if (!after || !r.paging?.next || (reachedOld && allHeldFound) || ig.remaining() < 8) break;
+    }
+  } catch (e) {
+    if (!(e instanceof IgError) || e.tokenProblem || e.rateLimited) throw e;
+    if (!/reduce the amount/i.test(e.message || '')) throw e; // a passing hiccup: skipped now, retried next check
+    await setSetting(env, 'inbox_plain_until', Date.now() + 10 * 60 * 1000); // use the old way for 10 minutes
+    await log(env, 'warn', 'inbox_list_failed', e.summary());
+    return null;
+  }
+  const someMsgs = chats.flatMap((c) => c.messages?.data || []);
+  if (chats.length && (!someMsgs.length || someMsgs.some((m) => !m.from) || chats.every((c) => !c.participants))) return null;
+  return chats;
+}
+
 async function handleReply(env, ig, me, summary, guard, lead, updated, finder) {
   if (ig.remaining() < 3) throw new BudgetExceeded();
   let convId = lead.conv_id;
@@ -559,8 +656,7 @@ async function handleReply(env, ig, me, summary, guard, lead, updated, finder) {
   if (!upd || upd === lead.conv_seen_at) return; // nothing new in this chat
   guard();
 
-  // Instagram times have 1-second precision, so allow a 1-second margin around our DM.
-  const after = Math.max(Math.floor(ms(lead.dm_sent_at) / 1000) * 1000 - 1000, ms(lead.last_handled_msg_at));
+  const after = repliedAfter(lead);
   const msgs = await readMessages(ig, convId, after);
   const others = msgs.filter((m) => m.from && !isMine(m.from, me));
   // Wrong chat saved earlier: forget it and look it up again, instead of answering someone else's tap.
@@ -579,12 +675,22 @@ async function handleReply(env, ig, me, summary, guard, lead, updated, finder) {
     return;
   }
 
+  await handleTap(env, ig, summary, lead, fromThem[0], seenMark);
+}
+
+// Someone answered our DM: check the follow, then send the link (or "follow me first").
+async function handleTap(env, ig, summary, lead, tap, seenMark) {
   const camp = campaignOf(lead);
-  const tap = fromThem[0];
+  if (ig.appUse() >= PACE_STOP) {
+    summary.paced = (summary.paced || 0) + 1;
+    if (lead.last_error !== PENDING) await updateLead(env, lead.id, { last_error: PENDING });
+    return;
+  }
   summary.taps++;
   const igsid = lead.commenter_id || tap.from?.id;
   try { await answerTap(env, ig, summary, lead, camp, tap, igsid, seenMark); }
   catch (e) {
+    if (e instanceof IgError && e.rateLimited && lead.last_error !== PENDING) await updateLead(env, lead.id, { last_error: PENDING });
     if (!(e instanceof IgError) || e.tokenProblem || e.rateLimited || e.status >= 500) throw e;
     // Meta refuses for good (e.g. more than 24 h since their message): wait for their next message.
     await updateLead(env, lead.id, { last_error: e.message, last_handled_msg_at: normTime(tap.created_time), conv_seen_at: seenMark });
@@ -609,7 +715,7 @@ async function answerTap(env, ig, summary, lead, camp, tap, igsid, seenMark) {
   } else {
     await ig.sendMessage(igsid, buttonMessage(fill(camp.not_following_text, lead, camp), camp, lead));
     await updateLead(env, lead.id, {
-      follow_fails: lead.follow_fails + 1, taps: lead.taps + 1,
+      follow_fails: lead.follow_fails + 1, taps: lead.taps + 1, last_error: null,
       last_handled_msg_at: normTime(tap.created_time), conv_seen_at: seenMark,
     });
     summary.followFails++;

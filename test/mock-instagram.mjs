@@ -108,6 +108,8 @@ export function handler() {
     for (const kind of ['media', 'conversations', 'messages']) {
       if (S.flags['fail_' + kind] > 0 && p.endsWith('/' + kind)) { S.flags['fail_' + kind]--; return err(res, 500, 1, 'An unknown error occurred'); }
     }
+    if (S.flags.usage != null) res.setHeader('x-app-usage', JSON.stringify({ call_count: 10, total_cputime: 0, total_time: S.flags.usage }));
+    if (S.flags.throttle) { res.setHeader('x-app-usage', '{"call_count":101,"total_time":12,"total_cputime":3}'); return err(res, 403, 4, '(#4) Application request limit reached'); }
     if (S.flags.revokeTokens) return err(res, 400, 190, 'Error validating access token: Session has expired');
     // Meta: each host only accepts its own kind of token.
     if (!(fb ? VALID_FB : VALID).has(auth)) return err(res, 400, 190, 'Invalid OAuth access token - Cannot parse access token');
@@ -130,12 +132,15 @@ export function handler() {
     if (req.method === 'GET' && acct && b === 'conversations') {
       if (url.searchParams.get('platform') !== 'instagram') return err(res, 400, 100, 'platform required');
       let list = Object.entries(S.convs).map(([id, c]) => ({ id, updated_time: c.updated_time, user: c.user }));
+      const wantMsgs = String(url.searchParams.get('fields')).includes('messages');
+      if (wantMsgs && S.flags.noInboxMessages) return err(res, 500, 1, "Please reduce the amount of data you're asking for, then retry your request");
       const uid = url.searchParams.get('user_id');
       // Seen live 2026-11-30: graph.facebook.com ignores user_id and returns everyone's chats, newest first.
       if (uid && !fb) list = list.filter((c) => c.user === uid);
       list.sort((x, y) => (x.updated_time < y.updated_time ? 1 : -1));
       return send(res, 200, { data: list.slice(0, Number(url.searchParams.get('limit') || 25)).map(({ id, updated_time, user }) => ({
         id, updated_time,
+        ...(wantMsgs ? { messages: { data: S.convs[id].messages.slice(0, 5).map((m) => (S.flags.messagesIdsOnly ? { id: m.id, created_time: m.created_time } : m)) } } : {}),
         ...(String(url.searchParams.get('fields')).includes('participants') ? { participants: { data: [{ id: S.me.user_id, username: S.me.username }, { id: user, username: S.users[user].username }] } } : {}),
       })) });
     }

@@ -5,6 +5,38 @@ import { Instagram, IgError } from './instagram.js';
 import { getSettings, setSetting, log, nowIso } from './db.js';
 import { matchesKeyword, ms } from './engine.js';
 
+// Read-only: can the bot see a DM from this person (for example a stranger in Message Requests)?
+// Looks only for that one username and returns nothing about any other chat.
+export async function auditDm(env, username) {
+  const s = await getSettings(env);
+  const ig = new Instagram(env, s.access_token, 12, s.ig_user_id);
+  const want = username.toLowerCase();
+  const out = { at: nowIso(), user: username, found: false, chatsChecked: 0 };
+  try {
+    let after;
+    for (let page = 0; page < 4 && !out.found; page++) {
+      const r = await ig.conversationsWithPeople(after);
+      for (const c of r.data || []) {
+        out.chatsChecked++;
+        const p = (c.participants?.data || []).find((x) => (x.username || '').toLowerCase() === want);
+        if (!p) continue;
+        Object.assign(out, { found: true, position: out.chatsChecked, updated: c.updated_time, personId: !!p.id });
+        const m = await ig.conversationMessages(c.id);
+        const theirs = (m.messages?.data || []).filter((x) => x.from?.id === p.id || (x.from?.username || '').toLowerCase() === want);
+        out.theirMessages = theirs.length;
+        out.newest = theirs[0] ? { at: theirs[0].created_time, textReadable: typeof theirs[0].message === 'string' && theirs[0].message.length > 0, text: (theirs[0].message || '').slice(0, 60) } : null;
+        try { out.follows = (await ig.userProfile(p.id)).is_user_follow_business ?? null; }
+        catch (e) { out.followCheckError = e instanceof IgError ? e.summary() : { message: e.message }; }
+        break;
+      }
+      after = r.paging?.cursors?.after;
+      if (!after || !r.paging?.next) break;
+    }
+  } catch (e) { out.error = e instanceof IgError ? e.summary() : { message: e.message }; }
+  await log(env, 'info', 'dm_check', out);
+  return out;
+}
+
 const FIELDS = 'id,text,timestamp,username,from{id,username},parent_id';
 
 export async function auditComments(env, mediaId) {

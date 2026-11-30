@@ -83,6 +83,7 @@ export function statusCard(s) {
   if (!connected) state = `<span class="warn">Not connected</span> — <a href="/settings">paste your Instagram token</a>`;
   else if (tokenBad) state = `<span class="bad">Instagram rejected the token</span> — <a href="/settings">paste a new one</a>`;
   else if (s.paused === '1') state = `<span class="warn">Paused</span> (not sending anything)`;
+  else if (Date.now() < Number(s.rate_rest_until || 0)) state = `<span class="warn">Instagram asked the bot to slow down</span>: resting until ${localTime(Number(s.rate_rest_until))}. Nothing is lost; it catches up after.`;
   else state = `<span class="ok">Running</span> as @${esc(s.ig_username || '?')} · checks every minute`;
   return `<div class="card"><div class="row" style="justify-content:space-between">
 <div><h2 style="margin:0">Bot status</h2><div>${state}</div>
@@ -170,6 +171,13 @@ export function logPage(rows, level) {
 ${rows.length ? `<div class="tw"><table>${body}</table></div>` : '<p class="muted">Nothing logged yet.</p>'}</div>`, { nav: '/log' });
 }
 
+export function dmCheckPage(d) {
+  const yes = d.found && d.newest?.textReadable;
+  return layout('DM check', `<div class="card"><h1>DM check: @${esc(d.user)}</h1>
+<p class="${yes ? 'ok' : 'bad'}">${d.error ? `Instagram returned an error: ${esc(d.error.message)}` : yes ? `The bot can see and read their DM: "${esc(d.newest.text)}"` : d.found ? 'The bot sees the chat but could not read a message from them.' : `No chat with this person in the newest ${d.chatsChecked} chats.`}</p>
+<p class="muted">Nothing was sent.</p><pre>${esc(JSON.stringify(d, null, 1))}</pre></div>`, { nav: '/settings' });
+}
+
 export function auditPage(a) {
   const missed = a.comments.filter((c) => c.keyword && !c.lead).length;
   const rows = a.comments.map((c) => `<tr><td>${localTime(c.at, true)}</td><td>@${esc(c.user || '?')}</td><td>${esc(c.text)}</td>
@@ -192,6 +200,8 @@ ${s.access_token ? `<form method="post" action="/settings/test" class="inline"><
 ${media && media.length ? `<div class="card"><h2>Check for missed comments</h2><p class="hint">Reads one post's comments and shows which ones the bot hasn't caught. Sends nothing.</p>
 <form method="post" action="/settings/check-comments"><select name="media_id">${media.map((m) => `<option value="${esc(m.id)}">${esc(localTime(m.timestamp))} · ${esc((m.caption || '(no caption)').slice(0, 60))} · ${m.comments_count ?? 0} comments</option>`).join('')}</select>
 <p><button class="btn sec">Check this post</button></p></form></div>` : ''}
+${s.access_token ? `<div class="card"><h2>Check a DM</h2><p class="hint">Can the bot see a DM from this person? Sends nothing.</p>
+<form method="post" action="/settings/check-dm"><input type="text" name="username" placeholder="username"><p><button class="btn sec">Check this DM</button></p></form></div>` : ''}
 <div class="card"><h2>Pause switch</h2><p>${s.paused === '1' ? 'The bot is <b class="warn">paused</b>: it sends nothing.' : 'The bot is <b class="ok">on</b>.'}</p>
 <form method="post" action="/settings/pause" class="inline"><input type="hidden" name="paused" value="${s.paused === '1' ? '0' : '1'}"><button class="btn ${s.paused === '1' ? '' : 'sec'}">${s.paused === '1' ? 'Resume bot' : 'Pause bot'}</button></form></div>
 <div class="card"><form method="post" action="/logout" class="inline"><button class="btn sec">Sign out</button></form></div>`, { nav: '/settings', flash, flashErr });

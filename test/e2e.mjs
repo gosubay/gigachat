@@ -3,6 +3,7 @@
 import { spawn, execSync } from 'node:child_process';
 import fs from 'node:fs';
 import { start as startMock } from './mock-instagram.mjs';
+import { replyPollDue, heaviestUsage } from '../src/engine.js';
 
 const BOT = 'http://127.0.0.1:8787';
 const MOCK = 'http://127.0.0.1:8788';
@@ -61,7 +62,7 @@ async function main() {
   execSync(`npx wrangler d1 migrations apply gigachat_db --local --persist-to ${STATE_DIR}`, { stdio: 'pipe' });
 
   const mockServer = await startMock(8788);
-  const dev = spawn('npx', ['wrangler', 'dev', '--port', '8787', '--ip', '127.0.0.1', '--persist-to', STATE_DIR, '--test-scheduled', '--var', `IG_API_BASE:${MOCK}`, '--var', `FB_API_BASE:${MOCK}/fb`, '--var', `ADMIN_PASSWORD:${PASSWORD}`, '--var', 'PASS_SECONDS:0,2', ...(BURST ? ['--var', 'CALL_BUDGET:8', '--var', 'DB_QUERY_BUDGET:28'] : [])], { shell: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  const dev = spawn('npx', ['wrangler', 'dev', '--port', '8787', '--ip', '127.0.0.1', '--persist-to', STATE_DIR, '--test-scheduled', '--var', `IG_API_BASE:${MOCK}`, '--var', `FB_API_BASE:${MOCK}/fb`, '--var', `ADMIN_PASSWORD:${PASSWORD}`, '--var', 'PASS_SECONDS:0,2', '--var', 'RATE_REST_SECONDS:3', ...(BURST ? ['--var', 'CALL_BUDGET:8', '--var', 'DB_QUERY_BUDGET:28'] : [])], { shell: true, stdio: ['ignore', 'pipe', 'pipe'] });
   let devLog = '';
   dev.stdout.on('data', (d) => (devLog += d));
   dev.stderr.on('data', (d) => (devLog += d));
@@ -72,6 +73,16 @@ async function main() {
 
     if (BURST) { await burst(); return; }
     if (FB) console.log('(Unified Login mode: EAA token, graph.facebook.com)');
+    console.log('How often the inbox is read');
+    const T = Date.now(), at = (min) => [{ dm_sent_at: new Date(T - min * 60000).toISOString() }];
+    const due = (w, o) => replyPollDue(w, { now: T, ...o });
+    check('fresh DM: every check', due(at(5), { first: false, minute: 1 }) === true);
+    check('DM hours ago: once a minute, not on later checks', due(at(120), { first: true, minute: 1 }) && !due(at(120), { first: false, minute: 1 }));
+    check('DM days ago: every 5 minutes', due(at(3000), { minute: 5 }) && !due(at(3000), { minute: 4 }));
+    check('limit nearly used: once a minute when fresh', due(at(5), { minute: 4, heaviest: 90 }) && !due(at(5), { first: false, minute: 4, heaviest: 90 }));
+    check('"Run check now" always reads it; nobody waiting never does', due(at(3000), { manual: true, first: false, minute: 4 }) && !due([], { manual: true }));
+    check("Meta's usage header is understood", heaviestUsage(JSON.stringify({ usage: { 'x-app-usage': '{"call_count":19,"total_cputime":0,"total_time":122}' } })) === 122 && heaviestUsage('{}') === 0 && heaviestUsage(null) === 0);
+
     console.log('Login');
     check('dashboard asks for login', (await bot('/')).location === '/login');
     check('wrong password refused', (await bot('/login', { password: 'nope' })).status === 401);
@@ -189,6 +200,15 @@ async function main() {
     const fails = JSON.parse((await bot('/debug.json')).text).logs.filter((l) => l.event === 'reply_failed').length;
     check('the refused message is logged once, not retried forever', fails === 1, fails);
 
+    console.log('DM check (read-only)');
+    const sentBefore = (await mock('/_mock/state')).sent.length;
+    await mock('/_mock/message', { user: 'newbie', text: 'INBETWEEN' });
+    r = await bot('/settings/check-dm', { username: '@newbie' });
+    check('a DM from a stranger is found and readable', r.text.includes('can see and read their DM') && r.text.includes('INBETWEEN'), r.text.slice(-600));
+    r = await bot('/settings/check-dm', { username: 'nobody_here' });
+    check('a person without a chat is reported as not found', r.text.includes('No chat with this person') && !r.text.includes('newbie'), r.text.slice(-400));
+    check('the DM check sends nothing', (await mock('/_mock/state')).sent.length === sentBefore);
+
     console.log('Meta server errors');
     const cron = async () => { const before = (await lastRun()).at; await fetch(BOT + '/__scheduled?cron=*+*+*+*+*'); await until(async () => (await lastRun()).at !== before, 12000); return lastRun(); };
     await mock('/_mock/flags', { fail_conversations: 1 });
@@ -259,6 +279,69 @@ async function main() {
       const calls = (await mock('/_mock/state')).calls.slice(callsBeforeConnect);
       check('Unified Login: every call went to graph.facebook.com', calls.length > 0 && calls.every((x) => x.includes(' /fb/')), calls.filter((x) => !x.includes(' /fb/')));
     }
+
+    console.log('Going easy on Meta');
+    const opens = async () => (await mock('/_mock/state')).calls.filter((x) => /GET .*\/CONV_/.test(x)).length;
+    await mock('/_mock/flags', { messagesIdsOnly: false, rejectQuickRepliesInPrivateReply: false });
+    let o1 = await opens();
+    await mock('/_mock/comment', { media: 'M1', user: 'yuri', text: 'ai' });
+    await runCheck();
+    await runCheck();
+    await runCheck();
+    check('no chat is opened just to see our own DM', (await opens()) === o1, (await opens()) - o1);
+    await sleep(1100);
+    await mock('/_mock/follow', { user: 'yuri' });
+    await mock('/_mock/message', { user: 'yuri', text: 'Send me the link' });
+    await runCheck();
+    check('a tap is answered without opening the chat', (await sentTo('yuri')).length === 2 && (await opens()) === o1, await sentTo('yuri'));
+    console.log('Pacing near the limit');
+    await mock('/_mock/comment', { media: 'M1', user: 'amy2', text: 'ai' });
+    await runCheck();
+    await sleep(1100);
+    await mock('/_mock/follow', { user: 'amy2' });
+    await mock('/_mock/message', { user: 'amy2', text: 'Send me the link' });
+    await mock('/_mock/comment', { media: 'M1', user: 'bea2', text: 'ai' });
+    await mock('/_mock/flags', { usage: 97 });
+    await runCheck();
+    const paced = await lastRun();
+    check('at 97% nothing is sent, and it is not counted as throttled', (await sentTo('amy2')).length === 1 && (await sentTo('bea2')).length === 0 && !paced.stoppedBy && paced.paced >= 2, paced);
+    check('the comment is saved for later and the waiting tap is visible', JSON.parse((await bot('/debug.json')).text).leads.some((l) => l.commenter_username === 'amy2' && /limit/i.test(l.last_error || '')));
+    await mock('/_mock/flags', { usage: 20 });
+    await runCheck();
+    check('when there is room again, both are answered', (await sentTo('amy2')).length === 2 && (await sentTo('bea2')).length === 1, [await sentTo('amy2'), await sentTo('bea2')]);
+    check('the "waiting" note is cleared', JSON.parse((await bot('/debug.json')).text).leads.some((l) => l.commenter_username === 'amy2' && !l.last_error));
+    await mock('/_mock/flags', { usage: null });
+
+    console.log('If Meta refuses the bigger inbox list');
+    await mock('/_mock/flags', { noInboxMessages: true });
+    await mock('/_mock/comment', { media: 'M1', user: 'zane', text: 'ai' });
+    await runCheck();
+    await sleep(1100);
+    await mock('/_mock/follow', { user: 'zane' });
+    await mock('/_mock/message', { user: 'zane', text: 'Send me the link' });
+    await runCheck();
+    check('if Meta refuses the bigger inbox list, the old way still delivers', (await sentTo('zane')).length === 2, await sentTo('zane'));
+    await mock('/_mock/flags', { noInboxMessages: false });
+    check('the old way is used because Meta refused the list, and that is logged', JSON.parse((await bot('/debug.json')).text).logs.some((l) => l.event === 'inbox_list_failed'));
+
+    console.log('Meta throttling');
+    await mock('/_mock/comment', { media: 'M1', user: 'xena', text: 'ai' });
+    await mock('/_mock/flags', { throttle: true });
+    await runCheck();
+    const throttled = await lastRun();
+    check('throttled run stops and says so', /rate limit/.test(throttled.stoppedBy || ''), throttled);
+    const callsNow = async () => (await mock('/_mock/state')).calls.length;
+    const c1 = await callsNow();
+    await runCheck();
+    check('while resting the bot makes no Instagram calls', (await callsNow()) === c1, (await callsNow()) - c1);
+    check('the usage reading survives a resting run', String((await lastRun()).usage?.['x-app-usage']).includes('101'));
+    check('log records how much of the limit is used', JSON.parse((await bot('/debug.json')).text).logs.some((l) => l.event === 'rate_limited' && String(l.detail).includes('call_count')));
+    r = await bot('/');
+    check('home page says the bot is resting', r.text.includes('resting'));
+    await mock('/_mock/flags', { throttle: false, usage: 20 });
+    await sleep(3200);
+    await runCheck();
+    check('after the rest the waiting comment is answered', (await sentTo('xena')).length === 1);
 
     console.log('Token expiry');
     await mock('/_mock/flags', { revokeTokens: true });

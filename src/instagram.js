@@ -13,7 +13,7 @@ export class BudgetExceeded extends Error {
 }
 
 export class IgError extends Error {
-  constructor(status, body, path) {
+  constructor(status, body, path, usage) {
     const err = (body && body.error) || {};
     super(err.message || `HTTP ${status}`);
     this.name = 'IgError';
@@ -23,6 +23,7 @@ export class IgError extends Error {
     this.type = err.type;
     this.path = path;
     this.body = body;
+    this.usage = usage || null;
   }
   get tokenProblem() {
     return this.code === 190 || this.status === 401;
@@ -31,7 +32,7 @@ export class IgError extends Error {
     return [4, 17, 32, 613].includes(this.code) || this.status === 429;
   }
   summary() {
-    return { path: this.path, status: this.status, code: this.code, subcode: this.subcode, message: this.message };
+    return { path: this.path, status: this.status, code: this.code, subcode: this.subcode, message: this.message, ...(this.usage ? { usage: this.usage } : {}) };
   }
 }
 
@@ -45,7 +46,17 @@ export class Instagram {
     this.budget = budget ?? Number(env.CALL_BUDGET || 45);
     this.calls = 0;
     this.ms = 0; // time spent waiting on Meta (debug)
+    this.usage = null; // Meta's own usage headers, and when x-app-usage was last seen
+    this.usageAt = 0;
     this.trace = []; // [call, ms] per call (debug)
+  }
+
+  // Highest percentage of Meta's app limit used (0 if unknown). A reading older than 5 minutes is
+  // capped at 90, so the bot dares one send and gets a new reading instead of waiting forever.
+  appUse() {
+    let v = 0;
+    try { v = Math.max(0, ...Object.values(JSON.parse(this.usage['x-app-usage'])).map(Number).filter(Number.isFinite)); } catch { return 0; }
+    return Date.now() - this.usageAt > 5 * 60 * 1000 ? Math.min(v, 90) : v;
   }
 
   remaining() {
@@ -66,9 +77,14 @@ export class Instagram {
     let res, text;
     try { res = await fetch(url.toString(), init); text = await res.text(); }
     finally { const d = Date.now() - t0; this.ms += d; if (this.trace.length < 40) this.trace.push(`${method} ${path.replace(/\/\d{6,}/g, '/:id')} ${d}`); }
+    // How much of Meta's limits is used, as Meta reports it (percent). Kept for the debug log.
+    const usage = {};
+    for (const h of ['x-app-usage', 'x-business-use-case-usage']) { const v = res.headers.get(h); if (v) usage[h] = v.slice(0, 400); }
+    if (usage['x-app-usage']) this.usageAt = Date.now();
+    if (Object.keys(usage).length) this.usage = { ...this.usage, ...usage };
     let data = null;
     try { data = text ? JSON.parse(text) : null; } catch { data = { raw: text.slice(0, 500) }; }
-    if (!res.ok || (data && data.error)) throw new IgError(res.status, data, `${method} ${path}`);
+    if (!res.ok || (data && data.error)) throw new IgError(res.status, data, `${method} ${path}`, this.usage);
     return data;
   }
 
@@ -129,6 +145,12 @@ export class Instagram {
   // graph.facebook.com: it returns everyone's chats, so the bot matches the person itself.)
   async conversationsWithPeople(after) {
     return this.request('GET', `${await this.acct()}/conversations`, { query: { platform: 'instagram', fields: 'id,updated_time,participants', limit: 20, after } });
+  }
+
+  // Newest chats with who is in them AND their latest messages, in one call: no need to open each chat
+  // (opening chats and sending are what Meta's app limit counts most).
+  async inbox(after) {
+    return this.request('GET', `${await this.acct()}/conversations`, { query: { platform: 'instagram', fields: 'id,updated_time,participants,messages.limit(5){id,created_time,from,message}', limit: 20, after } });
   }
 
   // Tries to get the newest messages with sender + text in one call.
