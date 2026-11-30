@@ -14,13 +14,13 @@ export async function auditComments(env, mediaId) {
   const all = new Map();
   const problem = (e) => (e instanceof IgError ? e.summary() : { message: e.message });
 
-  const probe = async (name, path, query, pick = (r) => r) => {
+  const probe = async (name, path, query, pick = (r) => r, version = null) => {
     const p = { n: 0, pages: [] };
     out.probes[name] = p;
     try {
       let after;
       for (let i = 0; i < 4; i++) {
-        const r = pick(await ig.request('GET', path, { query: { ...query, after } })) || {};
+        const r = pick(await ig.request('GET', version ? `/${version}${path}` : path, { query: { ...query, after }, versioned: !version })) || {};
         const data = r.data || [];
         const times = data.map((c) => ms(c.timestamp));
         p.pages.push({
@@ -50,6 +50,19 @@ export async function auditComments(env, mediaId) {
   await probe('ordered', `/${mediaId}/ordered_comments`, { fields: FIELDS, limit: 50 });
   await probe('expanded', `/${mediaId}`, { fields: `comments.limit(50){${FIELDS}}` }, (r) => r.comments);
 
+  await probe('newerApi', `/${mediaId}/comments`, { fields: FIELDS, limit: 50 }, undefined, 'v27.0');
+  await probe('v25', `/${mediaId}/comments`, { fields: FIELDS, limit: 50 }, undefined, 'v25.0');
+
+  // Comments the bot answered that Meta's list leaves out: what does Meta say about each one directly?
+  const { results: answered } = await env.DB.prepare('SELECT comment_id, commenter_username FROM leads WHERE media_id = ? ORDER BY id DESC LIMIT 60').bind(mediaId).all();
+  out.unlisted = [];
+  for (const l of answered.filter((x) => !all.has(x.comment_id)).slice(0, 4).concat(answered.filter((x) => all.has(x.comment_id)).slice(0, 2))) {
+    const rec = { user: l.commenter_username, listed: all.has(l.comment_id) };
+    try { rec.meta = await ig.request('GET', `/${l.comment_id}`, { query: { fields: 'id,text,timestamp,username,hidden,like_count,parent_id,media{id},replies.limit(5){id}' } }); }
+    catch (e) { rec.error = problem(e); }
+    out.unlisted.push(rec);
+  }
+
   const { results: leads } = await env.DB.prepare('SELECT comment_id FROM leads WHERE media_id = ?').bind(mediaId).all();
   const { results: camps } = await env.DB.prepare('SELECT name, keywords, media_id FROM campaigns WHERE active = 1').all();
   const known = new Set(leads.map((l) => l.comment_id));
@@ -78,6 +91,7 @@ export async function auditComments(env, mediaId) {
   // Meta's count includes replies, so compare it with comments + replies.
   out.replies = (out.probes.replies.pages || []).reduce((n, p) => n + p.replies, 0);
   out.withheld = out.probes.replies.error ? null : Math.max(0, out.count - out.comments.length - out.replies);
+  out.unlistedCount = answered.filter((x) => !all.has(x.comment_id)).length;
   out.calls = ig.calls;
   await setSetting(env, 'last_audit', JSON.stringify(out));
   await log(env, 'info', 'comment_check', {
