@@ -469,6 +469,9 @@ async function main() {
     await bot('/settings/legal', { name: 'Test <b>Co', email: 'hi@example.test' });
     const pr = await pub('/privacy');
     check('pages are public, with name and email, and safely escaped', pr.status === 200 && pr.text.includes('Test &lt;b&gt;Co') && pr.text.includes('hi@example.test') && (await pub('/data-deletion')).text.includes('hi@example.test'));
+    await bot('/settings/legal', { name: '', email: 'hi@example.test' });
+    const np = await pub('/privacy');
+    check('the name is optional and search engines are asked not to list it', np.status === 200 && np.text.includes('operated by the owner of @testcreator') && np.text.includes('googlebot') && (await pub('/data-deletion')).status === 200 && !np.text.includes('undefined'), np.text.slice(0, 300));
     const dbgNow = async () => JSON.parse((await bot('/debug.json')).text);
     const has = (x, name) => x.leads.filter((l) => l.commenter_username === name).length;
     const d0 = await dbgNow();

@@ -1,21 +1,22 @@
 // Public pages Meta asks for (/privacy, /data-deletion) and the tool that carries out a deletion request.
-// Off until the owner enters a name and contact email in Settings. Keep the text true to what the bot does.
+// Off until the owner enters a contact email in Settings; a name is optional (Meta's terms don't ask for one). Keep the text true to what the bot does.
 import { esc } from './dashboard.js';
 import { log, setSetting } from './db.js';
 
-export const legalOn = (s) => !!(s.legal_name && s.legal_email);
+export const legalOn = (s) => !!s.legal_email;
 
-const page = (title, body) => new Response(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title>
+const page = (title, body) => new Response(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title><meta name="googlebot" content="noindex"><meta name="bingbot" content="noindex">
 <style>body{max-width:720px;margin:0 auto;padding:32px 20px;font:16px/1.6 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;color:#1b1f24;background:#fff}h1{font-size:28px}h2{font-size:19px;margin-top:28px}</style></head><body>${body}</body></html>`,
 { headers: { 'Content-Type': 'text/html; charset=utf-8' } });
 
+const acctOf = (s) => (s.ig_username ? `@${esc(s.ig_username)}` : 'the connected Instagram account');
+const operator = (s) => esc(s.legal_name) || `the owner of ${acctOf(s)}`;
 const contact = (s) => `<a href="mailto:${esc(s.legal_email)}">${esc(s.legal_email)}</a>`;
 
 export function privacyPage(s) {
-  const name = esc(s.legal_name);
-  const acct = s.ig_username ? `@${esc(s.ig_username)}` : 'the connected Instagram account';
+  const acct = acctOf(s);
   return page('GigaChat privacy policy', `<h1>GigaChat privacy policy</h1>
-<p>GigaChat is a tool operated by ${name} ("we"). It replies to comments on ${acct} and sends the link a commenter asked for by direct message.</p>
+<p>GigaChat is a tool operated by ${operator(s)} ("we"). It replies to comments on ${acct} and sends the link a commenter asked for by direct message.</p>
 <h2>What we collect</h2>
 <ul><li>Your Instagram username and the ID Instagram gives us for you.</li>
 <li>Comments that contain one of our keywords: the text, the time, and the post. For other comments we may be alerted to, a technical log entry with your username and the comment's number.</li>
@@ -33,14 +34,14 @@ export function privacyPage(s) {
 <p>Until you ask us to delete it or the campaign is deleted. The technical log keeps the newest 5,000 events.</p>
 <h2>Your choices</h2>
 <p>You can ask what we hold about you, ask us to correct it, or ask us to delete it. See <a href="/data-deletion">how to delete your data</a> or write to ${contact(s)}.</p>
-<h2>Contact</h2><p>${name}, ${contact(s)}</p>`);
+<h2>Contact</h2><p>${contact(s)}</p>`);
 }
 
 export function deletionPage(s) {
   return page('Delete your GigaChat data', `<h1>Delete your GigaChat data</h1>
 <ol><li>Email ${contact(s)} with the subject "Delete my GigaChat data".</li>
 <li>Include your Instagram username. We may ask you to confirm it is yours by messaging us from that account.</li>
-<li>${esc(s.legal_name)} deletes your username, Instagram ID, comment text and log entries within 30 days and confirms by email.</li></ol>
+<li>We delete your username, Instagram ID, comment text and log entries within 30 days and confirm by email.</li></ol>
 <p>We keep only the number of the comment and the times we answered it, with no name attached, so that GigaChat does not message you about it again. Comments and messages on Instagram itself stay there until you delete them on Instagram.</p>
 <p><a href="/privacy">Privacy policy</a></p>`);
 }

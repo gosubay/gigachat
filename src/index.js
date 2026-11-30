@@ -212,15 +212,15 @@ async function route(request, env) {
     await log(env, 'info', secret ? 'webhook_secret_saved' : 'webhook_off');
     return redirect(withFlash('/settings', secret ? 'Saved. Now give Meta the address and verify token below.' : 'Webhook is off.'));
   }
-  // Public privacy pages (see legal.js): shown only while both fields are filled in.
+  // Public privacy pages (see legal.js): shown only while an email is filled in.
   if (path === '/settings/legal' && method === 'POST') {
     const f = await request.formData();
     const name = String(f.get('name') || '').trim().slice(0, 100), email = String(f.get('email') || '').trim().slice(0, 100);
-    if ((name || email) && !(name && /^[^\s@<>"]+@[^\s@<>"]+\.[a-z]{2,}$/i.test(email))) return redirect(withFlash('/settings', 'Fill in a name and a real email address. Nothing was saved.'));
+    if ((name || email) && !(/^[^\s@<>"]+@[^\s@<>"]+\.[a-z]{2,}$/i.test(email))) return redirect(withFlash('/settings', 'Fill in a real email address. Nothing was saved.'));
     await setSetting(env, 'legal_name', name);
     await setSetting(env, 'legal_email', email);
-    await log(env, 'info', name ? 'legal_pages_on' : 'legal_pages_off');
-    return redirect(withFlash('/settings', name ? 'The privacy pages are public now.' : 'The privacy pages are off.'));
+    await log(env, 'info', email ? 'legal_pages_on' : 'legal_pages_off');
+    return redirect(withFlash('/settings', email ? 'The privacy pages are public now.' : 'The privacy pages are off.'));
   }
   if (path === '/settings/delete-person' && method === 'POST') {
     const user = String((await request.formData()).get('username') || '').trim().replace(/^@/, '');

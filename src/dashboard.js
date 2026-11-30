@@ -219,9 +219,9 @@ ${s.api_key_hash ? '<form method="post" action="/settings/api-key-off" class="in
 ${s.webhook_app_secret ? `<p class="hint">Callback URL: <code>${esc(origin)}/webhook</code><br>Verify token: <code>${esc(s.webhook_verify_token)}</code></p>` : ''}
 <form method="post" action="/settings/webhook"><label>Meta app secret <span class="hint">— app settings → Basic → App secret. Leave empty and save to turn off.</span></label>
 <input type="password" name="secret" autocomplete="new-password"><p><button class="btn sec">Save</button></p></form></div>
-<div class="card"><h2>Privacy pages</h2><p>${s.legal_name && s.legal_email ? 'Public: <a href="/privacy">/privacy</a> and <a href="/data-deletion">/data-deletion</a>' : 'Off.'}</p>
-<p class="hint">Meta asks for these before an app can be published. The name and email are shown to everyone. Empty both and save to turn off.</p>
-<form method="post" action="/settings/legal"><label>Who runs this bot</label><input type="text" name="name" value="${esc(s.legal_name)}" autocomplete="off">
+<div class="card"><h2>Privacy pages</h2><p>${s.legal_email ? 'Public: <a href="/privacy">/privacy</a> and <a href="/data-deletion">/data-deletion</a>' : 'Off.'}</p>
+<p class="hint">Meta asks for these before an app can be published. The email (and name, if any) is shown to everyone. Empty both and save to turn off.</p>
+<form method="post" action="/settings/legal"><label>Who runs this bot <span class="hint">— optional</span></label><input type="text" name="name" value="${esc(s.legal_name)}" autocomplete="off">
 <label>Contact email</label><input type="text" name="email" value="${esc(s.legal_email)}" autocomplete="off"><p><button class="btn sec">Save</button></p></form></div>
 <div class="card"><h2>Delete a person's data</h2><p class="hint">For when someone asks. Removes their name, ID, comment text and log entries. This cannot be undone.</p>
 <form method="post" action="/settings/delete-person" onsubmit="return confirm('Delete everything stored about this person? This cannot be undone.')"><input type="text" name="username" placeholder="username" autocomplete="off"><p><button class="btn sec">Delete</button></p></form></div>
