@@ -40,7 +40,7 @@ Whether the bot is on, its campaigns and keywords, and how the last check went.
 
 ## GET /api/people
 People the bot knows, newest first. Optional: campaign_id, status, username, limit (max 200).
-status: new = queued, waiting_tap = DM sent and waiting for them to reply, delivered = link sent, dm_failed, expired.
+status: new = queued, sending = going out now, waiting_tap = DM sent and waiting for them to reply, delivered = link sent, dm_failed, expired.
 
 ## POST /api/answer
 Body: {"comments": ["<comment link or id>", ...], "preview": true}

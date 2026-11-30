@@ -58,7 +58,7 @@ export async function deletePerson(env, username) {
   const res = await env.DB.batch([
     env.DB.prepare(`DELETE FROM logs WHERE ${needles.map(() => 'INSTR(LOWER(detail), ?) > 0').join(' OR ')}`).bind(...needles),
     env.DB.prepare(`UPDATE leads SET commenter_username = NULL, commenter_id = NULL, comment_text = NULL, conv_id = NULL, conv_seen_at = NULL, last_error = NULL,
-      status = CASE WHEN status IN ('new', 'waiting_tap', 'dm_failed') THEN 'expired' ELSE status END,
+      status = CASE WHEN status IN ('new', 'sending', 'waiting_tap', 'dm_failed') THEN 'expired' ELSE status END,
       public_reply = CASE WHEN public_reply = 'failed' THEN 'off' ELSE public_reply END WHERE ${who}`).bind(u, ...ids),
   ]);
   await setSetting(env, 'last_audit', ''); // the last comment check lists usernames

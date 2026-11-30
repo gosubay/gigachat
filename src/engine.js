@@ -20,6 +20,8 @@ const SWEEP_POSTS = 5;
 const PACE_STOP = 95; // % of Meta's limit at which the bot stops sending and waits for room
 const PACE_SLOW = 70; // from here on, one send at a time
 const PENDING = "waiting: Instagram's limit is nearly used up";
+const INTERRUPTED = 'interrupted while sending';
+const INSTANT_MAX = 3; // instant sends in flight at once; the rest wait for the next check
 const RATE_REST_S = 300;
 const RATE_REST_MAX = 6;
 const PASS_DEFAULT = '0,20,40'; // checks per cron run, seconds after it fires (wrangler var PASS_SECONDS)
@@ -142,6 +144,24 @@ export function heaviestUsage(lastRun) {
   catch { return 0; }
 }
 
+// Meta's newest usage reading: from the last check or the last instant send.
+function latestUsage(s) {
+  let best = { usage: null, usageAt: 0 };
+  for (const raw of [s.last_run, s.usage_live]) {
+    try { const r = JSON.parse(raw); if (r.usage && Number(r.usageAt || 0) >= best.usageAt) best = { usage: r.usage, usageAt: Number(r.usageAt || 0) }; } catch { /* none yet */ }
+  }
+  return best;
+}
+
+async function startRest(env, rawEnv, rest, e) {
+  const base = Number(rawEnv.RATE_REST_SECONDS || RATE_REST_S);
+  const restS = Math.min(base * 2 ** rest, base * RATE_REST_MAX);
+  await setSetting(env, 'rate_rest_until', Date.now() + restS * 1000);
+  await setSetting(env, 'rate_rest_count', Math.min(rest + 1, 6));
+  await log(env, 'warn', 'rate_limited', { ...e.summary(), restSeconds: restS });
+  return restS;
+}
+
 // When each check starts, in seconds after the cron fires. Cron can't run more often than once a
 // minute, so one cron run does several checks (default 0s, 20s, 40s): DMs go out ~10s after a
 // comment on average instead of ~30s. All checks in a minute share the 45-call and 50-query limits.
@@ -173,7 +193,7 @@ export async function runOnce(rawEnv, trigger = 'cron') {
   let lastUsageAt = 0;
   try {
     let s = await getSettings(env);
-    try { const lr = JSON.parse(s.last_run); lastUsage = lr.usage || null; lastUsageAt = Number(lr.usageAt || 0); } catch { /* first run */ }
+    ({ usage: lastUsage, usageAt: lastUsageAt } = latestUsage(s));
     if (!s.access_token) { summary.stoppedBy = 'not connected'; return summary; }
     if (s.token_status === 'invalid') { summary.stoppedBy = 'token invalid - paste a new one in Settings'; return summary; }
     if (s.paused === '1') { summary.stoppedBy = 'paused'; return summary; }
@@ -214,12 +234,8 @@ export async function runOnce(rawEnv, trigger = 'cron') {
       await setSetting(env, 'token_status', 'invalid');
       await log(env, 'error', 'token_rejected', e.summary());
     } else if (e instanceof IgError && e.rateLimited) {
-      const base = Number(rawEnv.RATE_REST_SECONDS || RATE_REST_S);
-      const restS = Math.min(base * 2 ** rest, base * RATE_REST_MAX);
+      const restS = await startRest(env, rawEnv, rest, e);
       summary.stoppedBy = `Instagram rate limit - resting ${Math.round(restS / 60)} min`;
-      await setSetting(env, 'rate_rest_until', Date.now() + restS * 1000);
-      await setSetting(env, 'rate_rest_count', Math.min(rest + 1, 6));
-      await log(env, 'warn', 'rate_limited', { ...e.summary(), restSeconds: restS });
     } else {
       summary.stoppedBy = 'error: ' + (e.message || String(e));
       await log(env, 'error', 'run_crashed', { message: e.message, stack: String(e.stack || '').slice(0, 1500), ...(e.summary ? e.summary() : {}) });
@@ -431,24 +447,78 @@ export function pickCampaign(comment, mediaId, byMedia, anyPost) {
 }
 
 // ---------- Phase B: first DM (private reply) + public reply ----------
+const LEAD_SQL = `SELECT l.*, c.name AS c_name, c.comment_replies, c.dm_text, c.button_text, c.require_follow, c.link_text, c.link_url, c.not_following_text
+     FROM leads l JOIN campaigns c ON c.id = l.campaign_id`;
+
+// Takes these people for sending ('new' -> 'sending') in one query and returns the ids it got. A check
+// and an instant send can run at the same moment: only the one that gets the claim may send.
+async function claim(env, ids, extra = '') {
+  const { results } = await env.DB.prepare(
+    `UPDATE leads SET status = 'sending', updated_at = datetime('now') WHERE id IN (${ids.map(() => '?').join(',')}) AND status = 'new' ${extra} RETURNING id`
+  ).bind(...ids).all();
+  return new Set(results.map((r) => r.id));
+}
+async function unclaim(env, claimed) {
+  if (!claimed.size) return;
+  const ids = [...claimed];
+  await env.DB.prepare(`UPDATE leads SET status = 'new' WHERE id IN (${ids.map(() => '?').join(',')}) AND status = 'sending'`).bind(...ids).run();
+}
+
+// Sends the first DM + public reply for comments a webhook alert just saved. Anything it can't or
+// shouldn't send now stays 'new' for the next check.
+export async function sendInstant(rawEnv, ids) {
+  const started = Date.now();
+  const { env, counter } = countQueries(rawEnv);
+  const guard = () => { if (DB_QUERY_LIMIT - counter.n < DB_RESERVE) throw new BudgetExceeded(); };
+  const summary = { dmsSent: 0, publicReplies: 0, delivered: 0 };
+  let ig, claimed = new Set(), rest = 0;
+  try {
+    const s = await getSettings(env);
+    rest = Number(s.rate_rest_count || 0);
+    if (!s.access_token || !s.ig_user_id || s.token_status === 'invalid' || s.paused === '1' || Date.now() < Number(s.rate_rest_until || 0)) return;
+    ig = new Instagram(env, s.access_token, INSTANT_MAX * 3, s.ig_user_id);
+    const last = latestUsage(s);
+    if (last.usage) { ig.usage = last.usage; ig.usageAt = last.usageAt; }
+    if (ig.appUse() >= PACE_SLOW) return;
+    const take = ids.slice(0, INSTANT_MAX);
+    claimed = await claim(env, take, `AND (SELECT COUNT(*) FROM leads WHERE status = 'sending') < ${INSTANT_MAX}`);
+    if (!claimed.size) return;
+    const { results: leads } = await env.DB.prepare(`${LEAD_SQL} WHERE l.id IN (${[...claimed].map(() => '?').join(',')}) AND c.active = 1`).bind(...claimed).all();
+    await mapLimit(leads, 2, (lead) => sendFirstDm(env, ig, lead, summary, guard, claimed));
+  } catch (e) {
+    if (e instanceof IgError && e.rateLimited) await startRest(env, rawEnv, rest, e);
+    else if (!(e instanceof BudgetExceeded)) await log(env, 'warn', 'instant_failed', e.summary ? e.summary() : { message: e.message });
+  } finally {
+    await unclaim(env, claimed);
+    if (ig?.calls) {
+      if (ig.usage && ig.usageAt >= started) await setSetting(env, 'usage_live', JSON.stringify({ usage: ig.usage, usageAt: ig.usageAt }));
+      await log(env, 'info', 'instant_send', { ...summary, calls: ig.calls, ms: Date.now() - started });
+    }
+  }
+}
+
 async function phaseSendFirstDms(env, ig, summary, guard) {
-  const { results: leads } = await env.DB.prepare(
-    `SELECT l.*, c.name AS c_name, c.comment_replies, c.dm_text, c.button_text, c.require_follow, c.link_text, c.link_url, c.not_following_text
-     FROM leads l JOIN campaigns c ON c.id = l.campaign_id WHERE l.status = 'new' ORDER BY l.id LIMIT 20`
-  ).all();
+  const { results: leads } = await env.DB.prepare(`${LEAD_SQL} WHERE l.status = 'new' ORDER BY l.id LIMIT 20`).all();
   if (!leads.length) return;
   // Each person needs up to 3 calls (DM with button, plain DM fallback, public reply). Start only as
   // many as the budget covers; the rest wait for the next check.
   const now = leads.slice(0, Math.floor(ig.remaining() / 3));
-  await mapLimit(now, ig.appUse() >= PACE_SLOW ? 1 : 3, (lead) => sendFirstDm(env, ig, lead, summary, guard));
+  if (now.length) {
+    guard();
+    const claimed = await claim(env, now.map((l) => l.id));
+    try { await mapLimit(now.filter((l) => claimed.has(l.id)), ig.appUse() >= PACE_SLOW ? 1 : 3, (lead) => sendFirstDm(env, ig, lead, summary, guard, claimed)); }
+    finally { await unclaim(env, claimed); } // whoever wasn't reached waits for the next check
+  }
   if (now.length < leads.length) throw new BudgetExceeded();
 }
 
-async function sendFirstDm(env, ig, lead, summary, guard) {
-  if (ig.appUse() >= PACE_STOP) { summary.paced = (summary.paced || 0) + 1; return; } // stays 'new': sent when there's room
+// `claimed`: people this run holds. Taken out as soon as the outcome is known, so only the untouched ones are freed.
+async function sendFirstDm(env, ig, lead, summary, guard, claimed) {
+  if (ig.appUse() >= PACE_STOP) { summary.paced = (summary.paced || 0) + 1; return; } // freed again: sent when there's room
   guard();
   const camp = campaignOf(lead);
   if (Date.now() - ms(lead.commented_at) > PRIVATE_REPLY_WINDOW - 60_000) {
+    claimed.delete(lead.id);
     await updateLead(env, lead.id, { status: 'expired', last_error: 'comment older than 7 days' });
     return;
   }
@@ -471,6 +541,13 @@ async function sendFirstDm(env, ig, lead, summary, guard) {
     }
   }
 
+  claimed.delete(lead.id);
+  // An earlier attempt was cut off right after Meta accepted it: the DM is already there.
+  if (!sent.ok && lead.last_error === INTERRUPTED && /already/i.test(sent.error || '')) {
+    await updateLead(env, lead.id, { status: camp.require_follow ? 'waiting_tap' : 'delivered', dm_mode: mode, dm_sent_at: lead.updated_at ? new Date(ms(lead.updated_at)).toISOString() : nowIso(), last_error: null });
+    await log(env, 'info', 'dm_was_sent', { user: lead.commenter_username, campaign: camp.name });
+    return;
+  }
   if (sent.ok) {
     summary.dmsSent++;
     const fields = {
@@ -539,8 +616,11 @@ function campaignOf(lead) {
 async function phaseHandleReplies(env, ig, me, summary, guard, first, heaviest, plain) {
   // Give up on people who never replied after 30 days (once a minute is plenty).
   if (first) {
-    await env.DB.prepare(`UPDATE leads SET status = 'expired', updated_at = datetime('now') WHERE status = 'waiting_tap' AND dm_sent_at < ?`)
-      .bind(new Date(Date.now() - WAIT_FOR_TAP_MAX).toISOString()).run();
+    await env.DB.batch([
+      env.DB.prepare(`UPDATE leads SET status = 'expired', updated_at = datetime('now') WHERE status = 'waiting_tap' AND dm_sent_at < ?`).bind(new Date(Date.now() - WAIT_FOR_TAP_MAX).toISOString()),
+      // A send that was cut off half-way (the run was killed): free it.
+      env.DB.prepare(`UPDATE leads SET status = 'new', last_error = ? WHERE status = 'sending' AND updated_at < datetime('now', '-10 minutes')`).bind(INTERRUPTED),
+    ]);
   }
 
   const { results: waiting } = await env.DB.prepare(

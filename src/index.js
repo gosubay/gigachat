@@ -34,7 +34,7 @@ export default {
   },
 };
 
-async function route(request, env) {
+async function route(request, env, ctx) {
   const url = new URL(request.url);
   const path = url.pathname.replace(/\/+$/, '') || '/';
   const method = request.method;
@@ -43,7 +43,7 @@ async function route(request, env) {
   if (path === '/health') return new Response('ok');
 
   if (path === '/api' || path.startsWith('/api/')) return handleApi(request, env, path, url);
-  if (path === '/webhook') return handleWebhook(request, env, url);
+  if (path === '/webhook') return handleWebhook(request, env, url, ctx);
 
   if (path === '/privacy' || path === '/data-deletion') {
     const s = await getSettings(env);

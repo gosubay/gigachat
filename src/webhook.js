@@ -1,6 +1,7 @@
 // Meta webhook (instant alerts about new comments). Off until the app secret is saved in Settings.
-// It only saves matching comments, under the same rules as the normal check; the normal check sends.
-import { pickCampaign, isMine, ms } from './engine.js';
+// It saves matching comments under the same rules as the normal check, then sends their DM at once
+// (sendInstant). If that isn't possible right now, the normal check sends it.
+import { pickCampaign, isMine, ms, sendInstant } from './engine.js';
 import { getSettings, setSetting, log } from './db.js';
 
 function same(a, b) {
@@ -17,7 +18,7 @@ async function hmacHex(secret, bytes) {
 
 const text = (t, status = 200) => new Response(t, { status, headers: { 'Content-Type': 'text/plain' } });
 
-export async function handleWebhook(request, env, url) {
+export async function handleWebhook(request, env, url, ctx) {
   const s = await getSettings(env);
   if (!s.webhook_app_secret) return text('off', 403);
 
@@ -37,7 +38,8 @@ export async function handleWebhook(request, env, url) {
   let data;
   try { data = JSON.parse(new TextDecoder().decode(raw)); } catch { return text('ok'); }
   await setSetting(env, 'webhook_last', Date.now());
-  await saveComments(env, s, Array.isArray(data?.entry) ? data.entry : []);
+  const fresh = await saveComments(env, s, Array.isArray(data?.entry) ? data.entry : []);
+  if (fresh.length) ctx.waitUntil(sendInstant(env, fresh)); // after answering Meta, so it never waits for the DM
   return text('ok');
 }
 
@@ -54,7 +56,7 @@ async function saveComments(env, s, entries) {
       found.push({ id: String(v.id), text: v.text, from: v.from, parent_id: v.parent_id, media: String(v.media.id), timestamp: new Date(Number(en.time) * 1000 || Date.now()).toISOString() });
     }
   }
-  if (!found.length) return;
+  if (!found.length) return [];
   const { results: campaigns } = await env.DB.prepare('SELECT * FROM campaigns WHERE active = 1').all();
   const anyPost = campaigns.filter((c) => !c.media_id);
   const byMedia = new Map();
@@ -70,7 +72,8 @@ async function saveComments(env, s, entries) {
       `INSERT OR IGNORE INTO leads (campaign_id, comment_id, media_id, commenter_id, commenter_username, comment_text, commented_at, status) VALUES (?, ?, ?, ?, ?, ?, ?, 'new')`
     ).bind(camp.id, c.id, c.media, c.from?.id || null, c.from?.username || null, (c.text || '').slice(0, 500), new Date(ms(c.timestamp)).toISOString()));
   }
-  if (writes.length) await env.DB.batch(writes);
+  const saved = writes.length ? await env.DB.batch(writes) : [];
   // Kept so webhook alerts can be compared with what the normal check sees.
   await log(env, 'info', 'webhook_comments', seen.slice(0, 40));
+  return saved.filter((r) => r.meta.changes).map((r) => r.meta.last_row_id); // only comments nobody had saved yet
 }

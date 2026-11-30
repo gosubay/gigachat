@@ -149,6 +149,7 @@ export function handler() {
     if (req.method === 'POST' && acct && b === 'messages') {
       const r = body.recipient || {};
       const text = body.message?.text || '';
+      if (S.flags.slowMessages) await new Promise((ok) => setTimeout(ok, S.flags.slowMessages)); // real Meta takes seconds
       if (r.comment_id) {
         const all = Object.values(S.comments).flat();
         const c = all.find((x) => x.id === r.comment_id);
