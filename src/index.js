@@ -6,6 +6,7 @@ import { isLoggedIn, checkPassword, sessionCookie, clearCookie } from './auth.js
 import { Instagram } from './instagram.js';
 import { handleApi, createApiKey } from './api.js';
 import { handleWebhook } from './webhook.js';
+import { legalOn, privacyPage, deletionPage, deletePerson } from './legal.js';
 import * as ui from './dashboard.js';
 
 const html = (body, status = 200, headers = {}) => new Response(body, { status, headers: { 'Content-Type': 'text/html; charset=utf-8', ...headers } });
@@ -43,6 +44,12 @@ async function route(request, env) {
 
   if (path === '/api' || path.startsWith('/api/')) return handleApi(request, env, path, url);
   if (path === '/webhook') return handleWebhook(request, env, url);
+
+  if (path === '/privacy' || path === '/data-deletion') {
+    const s = await getSettings(env);
+    if (!legalOn(s)) return new Response('Not found', { status: 404 });
+    return path === '/privacy' ? privacyPage(s) : deletionPage(s);
+  }
 
   if (path === '/login') {
     if (method === 'POST') {
@@ -204,6 +211,22 @@ async function route(request, env) {
     if (secret && !(await getSettings(env)).webhook_verify_token) await setSetting(env, 'webhook_verify_token', crypto.randomUUID());
     await log(env, 'info', secret ? 'webhook_secret_saved' : 'webhook_off');
     return redirect(withFlash('/settings', secret ? 'Saved. Now give Meta the address and verify token below.' : 'Webhook is off.'));
+  }
+  // Public privacy pages (see legal.js): shown only while both fields are filled in.
+  if (path === '/settings/legal' && method === 'POST') {
+    const f = await request.formData();
+    const name = String(f.get('name') || '').trim().slice(0, 100), email = String(f.get('email') || '').trim().slice(0, 100);
+    if ((name || email) && !(name && /^[^\s@<>"]+@[^\s@<>"]+\.[a-z]{2,}$/i.test(email))) return redirect(withFlash('/settings', 'Fill in a name and a real email address. Nothing was saved.'));
+    await setSetting(env, 'legal_name', name);
+    await setSetting(env, 'legal_email', email);
+    await log(env, 'info', name ? 'legal_pages_on' : 'legal_pages_off');
+    return redirect(withFlash('/settings', name ? 'The privacy pages are public now.' : 'The privacy pages are off.'));
+  }
+  if (path === '/settings/delete-person' && method === 'POST') {
+    const user = String((await request.formData()).get('username') || '').trim().replace(/^@/, '');
+    if (!/^[\w.]{1,30}$/.test(user)) return redirect(withFlash('/settings', 'Type one Instagram username. Nothing was deleted.'));
+    const r = await deletePerson(env, user);
+    return redirect(withFlash('/settings', `Deleted: ${r.rows} comment records and ${r.logs} log entries.`));
   }
   if (path === '/settings/pause' && method === 'POST') {
     const paused = String((await request.formData()).get('paused')) === '1' ? '1' : '0';

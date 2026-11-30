@@ -461,6 +461,37 @@ async function main() {
     await bot('/settings/api-key-off', {});
     check('turning the key off stops it at once', (await api('/api/status', null, key)).status === 401);
 
+    console.log('Privacy pages and deletion requests');
+    const pub = async (path) => { const x = await fetch(BOT + path, { redirect: 'manual' }); return { status: x.status, text: await x.text() }; };
+    check('pages are off by default', (await pub('/privacy')).status === 404 && (await pub('/data-deletion')).status === 404);
+    await bot('/settings/legal', { name: 'Test <b>Co', email: 'nope' });
+    check('a bad email is not saved', (await pub('/privacy')).status === 404);
+    await bot('/settings/legal', { name: 'Test <b>Co', email: 'hi@example.test' });
+    const pr = await pub('/privacy');
+    check('pages are public, with name and email, and safely escaped', pr.status === 200 && pr.text.includes('Test &lt;b&gt;Co') && pr.text.includes('hi@example.test') && (await pub('/data-deletion')).text.includes('hi@example.test'));
+    const dbgNow = async () => JSON.parse((await bot('/debug.json')).text);
+    const has = (x, name) => x.leads.filter((l) => l.commenter_username === name).length;
+    const d0 = await dbgNow();
+    check('(muse1 and muse10 are stored)', has(d0, 'muse1') === 1 && has(d0, 'muse10') === 1);
+    const anon = await fetch(BOT + '/settings/delete-person', { method: 'POST', redirect: 'manual', body: new URLSearchParams({ username: 'muse10' }) });
+    check('deleting needs login', anon.headers.get('location') === '/login' && has(await dbgNow(), 'muse10') === 1);
+    await bot('/settings/delete-person', { username: '@muse1' });
+    const d1 = await dbgNow();
+    const left = d1.leads.find((l) => l.comment_id === ids.good);
+    check('name, id and text are gone; the comment number stays', left && !left.commenter_username && !left.commenter_id && !left.comment_text, left);
+    check('no trace in the log', !d1.logs.some((l) => String(l.detail).includes('"muse1"')));
+    check('longer usernames are untouched', has(d1, 'muse10') === 1);
+    await bot('/settings/delete-person', { username: "x' OR 1=1" });
+    check('odd input deletes nothing', has(await dbgNow(), 'muse10') === 1);
+    const sentNow = (await sentTo('muse1')).length;
+    await mock('/_mock/hide', { user: 'muse1', hidden: false });
+    await runCheck();
+    check('a deleted person is not messaged again for the same comment', (await sentTo('muse1')).length === sentNow);
+    check('campaign page still works', (await bot('/campaigns/1')).status === 200);
+    check('password boxes ask the browser not to fill them', ((await bot('/settings')).text.match(/type="password"[^>]*autocomplete="new-password"/g) || []).length === 2);
+    await bot('/settings/legal', { name: '', email: '' });
+    check('pages can be turned off', (await pub('/privacy')).status === 404);
+
     console.log('Token expiry');
     await mock('/_mock/flags', { revokeTokens: true });
     await mock('/_mock/comment', { media: 'M1', user: 'hank', text: 'ai' });

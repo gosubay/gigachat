@@ -43,6 +43,8 @@ export async function handleWebhook(request, env, url) {
 
 async function saveComments(env, s, entries) {
   const found = [];
+  const other = entries.filter((en) => en && String(en.id) !== String(s.ig_user_id)).map((en) => String(en.id)).slice(0, 5);
+  if (other.length) await log(env, 'info', 'webhook_ignored', { accounts: other }); // e.g. Meta's Test button
   for (const en of entries) {
     if (!en || String(en.id) !== String(s.ig_user_id)) continue; // another account
     for (const ch of Array.isArray(en.changes) ? en.changes : []) {

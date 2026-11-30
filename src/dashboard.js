@@ -204,7 +204,7 @@ export function settingsPage(s, test, flash, flashErr, media, origin = '') {
 <div class="card"><h2>Instagram connection</h2>
 <p>${s.access_token ? `Connected as <b>@${esc(s.ig_username || '?')}</b>${s.token_status === 'invalid' ? ' — <span class="bad">token rejected, paste a new one</span>' : ''}` : '<span class="warn">Not connected yet.</span>'}</p>
 <form method="post" action="/settings/token"><label>Instagram access token <span class="hint">— from developers.facebook.com → your app → API setup with Unified login → "Generate token". Starts with EAA (older apps: IG)</span></label>
-<input type="password" name="token" placeholder="Paste token here" autocomplete="off"><p class="row"><button class="btn">Save and test</button></p></form>
+<input type="password" name="token" placeholder="Paste token here" autocomplete="new-password"><p class="row"><button class="btn">Save and test</button></p></form>
 ${s.access_token ? `<form method="post" action="/settings/test" class="inline"><button class="btn sec">Run connection test again</button></form>` : ''}</div>
 ${media && media.length ? `<div class="card"><h2>Check for missed comments</h2><p class="hint">Reads one post's comments and shows which ones the bot hasn't caught. Sends nothing.</p>
 <form method="post" action="/settings/check-comments"><select name="media_id">${media.map((m) => `<option value="${esc(m.id)}">${esc(localTime(m.timestamp))} · ${esc((m.caption || '(no caption)').slice(0, 60))} · ${m.comments_count ?? 0} comments</option>`).join('')}</select>
@@ -218,7 +218,13 @@ ${s.api_key_hash ? '<form method="post" action="/settings/api-key-off" class="in
 <div class="card"><h2>Webhook (instant alerts)</h2><p>${s.webhook_app_secret ? `Listening. ${s.webhook_last ? `Last message from Meta: ${localTime(Number(s.webhook_last), true)}` : 'Nothing received from Meta yet.'}` : 'Off.'}</p>
 ${s.webhook_app_secret ? `<p class="hint">Callback URL: <code>${esc(origin)}/webhook</code><br>Verify token: <code>${esc(s.webhook_verify_token)}</code></p>` : ''}
 <form method="post" action="/settings/webhook"><label>Meta app secret <span class="hint">— app settings → Basic → App secret. Leave empty and save to turn off.</span></label>
-<input type="password" name="secret" autocomplete="off"><p><button class="btn sec">Save</button></p></form></div>
+<input type="password" name="secret" autocomplete="new-password"><p><button class="btn sec">Save</button></p></form></div>
+<div class="card"><h2>Privacy pages</h2><p>${s.legal_name && s.legal_email ? 'Public: <a href="/privacy">/privacy</a> and <a href="/data-deletion">/data-deletion</a>' : 'Off.'}</p>
+<p class="hint">Meta asks for these before an app can be published. The name and email are shown to everyone. Empty both and save to turn off.</p>
+<form method="post" action="/settings/legal"><label>Who runs this bot</label><input type="text" name="name" value="${esc(s.legal_name)}" autocomplete="off">
+<label>Contact email</label><input type="text" name="email" value="${esc(s.legal_email)}" autocomplete="off"><p><button class="btn sec">Save</button></p></form></div>
+<div class="card"><h2>Delete a person's data</h2><p class="hint">For when someone asks. Removes their name, ID, comment text and log entries. This cannot be undone.</p>
+<form method="post" action="/settings/delete-person" onsubmit="return confirm('Delete everything stored about this person? This cannot be undone.')"><input type="text" name="username" placeholder="username" autocomplete="off"><p><button class="btn sec">Delete</button></p></form></div>
 <div class="card"><h2>Pause switch</h2><p>${s.paused === '1' ? 'The bot is <b class="warn">paused</b>: it sends nothing.' : 'The bot is <b class="ok">on</b>.'}</p>
 <form method="post" action="/settings/pause" class="inline"><input type="hidden" name="paused" value="${s.paused === '1' ? '0' : '1'}"><button class="btn ${s.paused === '1' ? '' : 'sec'}">${s.paused === '1' ? 'Resume bot' : 'Pause bot'}</button></form></div>
 <div class="card"><form method="post" action="/logout" class="inline"><button class="btn sec">Sign out</button></form></div>`, { nav: '/settings', flash, flashErr });
