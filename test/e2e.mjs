@@ -258,6 +258,12 @@ async function main() {
     check('reply read even when Meta returns message ids only', e.length === 2 && e[1].text.includes('analyzer'), e);
 
     console.log('Dashboard');
+    const order = async (q) => { const t = (await bot('/' + q)).text; return t.indexOf('<b>Analyzer</b>') < t.indexOf('<b>Poker</b>') ? 'AP' : 'PA'; };
+    check('campaign list sorts by name A-Z, then Z-A', (await order('?sort=name')) === 'AP' && (await order('?sort=name&dir=desc')) === 'PA');
+    check('campaign list sorts by links delivered, biggest first, then flipped', (await order('?sort=delivered')) === 'AP' && (await order('?sort=delivered&dir=asc')) === 'PA');
+    r = await bot('/?sort=delivered');
+    check('sorted header is marked and links to the flipped order', r.text.includes('href="/?sort=delivered&dir=asc">Links delivered ▼</a>') && r.text.includes('href="/?sort=comments&dir=desc">Comments</a>'));
+    check('unknown sort is ignored', (await bot('/?sort=evil<script>')).status === 200);
     r = await bot('/campaigns/1');
     check('campaign page shows 8 links delivered', /<div class="n">8<\/div><div class="l">Links delivered/.test(r.text));
     check('campaign page shows 1 new follower (alice)', /<div class="n">1<\/div><div class="l">New followers/.test(r.text));

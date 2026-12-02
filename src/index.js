@@ -71,7 +71,7 @@ async function route(request, env, ctx) {
     const s = await getSettings(env);
     const { results: campaigns } = await env.DB.prepare('SELECT * FROM campaigns ORDER BY active DESC, id DESC').all();
     const { results: stats } = await env.DB.prepare(`${STATS_SQL} GROUP BY campaign_id`).all();
-    return html(ui.homePage(s, campaigns, stats, flash));
+    return html(ui.homePage(s, campaigns, stats, flash, { by: url.searchParams.get('sort'), dir: url.searchParams.get('dir') }));
   }
 
   if (path === '/run-now' && method === 'POST') {

@@ -42,6 +42,7 @@ h1{font-size:22px;margin:0 0 14px}h2{font-size:17px;margin:0 0 12px}
 .stat{background:#0f1216;border:1px solid var(--line);border-radius:10px;padding:12px}.stat .n{font-size:24px;font-weight:700}.stat .l{color:var(--muted);font-size:12px}
 table{width:100%;border-collapse:collapse;font-size:14px}th,td{text-align:left;padding:8px 6px;border-bottom:1px solid var(--line);vertical-align:top}th{color:var(--muted);font-weight:500;font-size:12px;text-transform:uppercase;letter-spacing:.04em}
 .tw{overflow-x:auto}
+th a.sort{color:inherit}th a.sort:hover{color:var(--text);text-decoration:none}th a.sort.on{color:var(--accent)}
 .btn{display:inline-block;background:var(--accent);color:#111;border:0;border-radius:8px;padding:9px 16px;font-weight:600;cursor:pointer;font-size:14px}
 .btn.sec{background:transparent;color:var(--text);border:1px solid var(--line)}.btn.bad{background:var(--bad);color:#111}
 form.inline{display:inline}
@@ -93,8 +94,26 @@ ${held ? `<div class="warn" style="font-size:13px">Instagram is holding back abo
 <form method="post" action="/run-now" class="inline"><button class="btn sec">Run check now</button></form></div></div>`;
 }
 
-export function homePage(s, campaigns, stats, flash) {
+// Campaign table columns you can sort by (click the header). Name sorts A→Z first, numbers biggest first;
+// clicking the same header again flips it. No sort = newest campaigns first, live ones on top.
+const SORT_COLS = [['name', 'Campaign'], ['comments', 'Comments'], ['dms', 'DMs sent'], ['tapped', 'Replied'], ['new_followers', 'New followers'], ['delivered', 'Links delivered'], ['failed', 'Failed']];
+
+export function homePage(s, campaigns, stats, flash, sort = {}) {
   const by = new Map(stats.map((x) => [x.campaign_id, x]));
+  const key = SORT_COLS.some(([k]) => k === sort.by) ? sort.by : '';
+  const dir = sort.dir === 'asc' || sort.dir === 'desc' ? sort.dir : key === 'name' ? 'asc' : 'desc';
+  const byName = (a, b) => String(a.name).localeCompare(String(b.name), 'en', { sensitivity: 'base', numeric: true });
+  if (key) {
+    const sign = dir === 'asc' ? 1 : -1;
+    campaigns = [...campaigns].sort((a, b) => key === 'name' ? sign * byName(a, b)
+      : sign * (((by.get(a.id) || {})[key] || 0) - ((by.get(b.id) || {})[key] || 0)) || byName(a, b));
+  }
+  const th = ([k, label]) => {
+    const on = k === key;
+    const next = on ? (dir === 'asc' ? 'desc' : 'asc') : k === 'name' ? 'asc' : 'desc';
+    return `<th><a class="sort${on ? ' on' : ''}" href="/?sort=${k}&dir=${next}">${label}${on ? (dir === 'asc' ? ' ▲' : ' ▼') : ''}</a></th>`;
+  };
+  const head = `<tr>${th(SORT_COLS[0])}<th></th>${SORT_COLS.slice(1).map(th).join('')}</tr>`;
   const rows = campaigns.map((c) => {
     const st = by.get(c.id) || {};
     return `<tr><td><a href="/campaigns/${c.id}"><b>${esc(c.name)}</b></a><br><span class="muted">${esc(c.keywords)} · ${c.media_id ? esc(c.media_label || 'one post') : 'any post'}</span></td>
@@ -103,7 +122,7 @@ export function homePage(s, campaigns, stats, flash) {
   }).join('');
   return layout('Campaigns', `${statusCard(s)}
 <div class="card"><div class="row" style="justify-content:space-between;margin-bottom:8px"><h1 style="margin:0">Campaigns</h1><a class="btn" href="/campaigns/new">+ New campaign</a></div>
-${campaigns.length ? `<div class="tw"><table><tr><th>Campaign</th><th></th><th>Comments</th><th>DMs sent</th><th>Replied</th><th>New followers</th><th>Links delivered</th><th>Failed</th></tr>${rows}</table></div>`
+${campaigns.length ? `<div class="tw"><table>${head}${rows}</table></div>`
     : '<p class="muted">No campaigns yet. Create one: pick a keyword, a post and the link to send.</p>'}
 <p class="hint">New followers = people who weren't following when they asked, then followed and got the link.</p></div>`, { nav: '/', flash });
 }
